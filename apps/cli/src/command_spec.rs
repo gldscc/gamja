@@ -25,23 +25,31 @@ impl CommandCategory {
 /// Local (offline or direct utility) CLI commands handled outside `remote`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum LocalCommand {
+    Function,
     Completions,
     Context,
     Storage,
     Probe,
     Vault,
     Kvstore,
+    Iam,
+    Up,
+    Down,
 }
 
 #[cfg(test)]
 impl LocalCommand {
     pub const ALL: &'static [Self] = &[
+        Self::Function,
         Self::Completions,
         Self::Context,
         Self::Storage,
         Self::Probe,
         Self::Vault,
         Self::Kvstore,
+        Self::Iam,
+        Self::Up,
+        Self::Down,
     ];
 }
 
@@ -213,8 +221,11 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
     CliCommandSpec {
         name: "status",
         category: CommandCategory::ClusterAdmin,
-        summary: "Show cluster or direct agent status",
-        usage_lines: &["status [--controller <url> --pki-dir <dir> | --agent <host:port>]"],
+        summary: "Show cluster, direct agent, or local bootstrap stack status",
+        usage_lines: &[
+            "status [--controller <url> --pki-dir <dir> | --agent <host:port>]",
+            "status [--dir <state-dir>]",
+        ],
         subcommands: &[],
         default_output: OutputFormat::Json,
         dispatch: CommandDispatch::Remote(RemoteCommand::Status),
@@ -491,6 +502,18 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         dispatch: CommandDispatch::Remote(RemoteCommand::Ask),
     },
     CliCommandSpec {
+        name: "iam",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Read access denials using a Console session",
+        usage_lines: &[
+            "iam denials list --addr <https://console-host> [--principal-arn <arn>] [--action <name>] [--since-ms <ms>] [--limit <count>] [--page <cursor>]",
+            "iam denials get <request-id> --addr <https://console-host>",
+        ],
+        subcommands: &["denials"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Local(LocalCommand::Iam),
+    },
+    CliCommandSpec {
         name: "authz",
         category: CommandCategory::ClusterAdmin,
         summary: "Manage pure role-only IAM authz policies and explain decisions",
@@ -528,6 +551,15 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         dispatch: CommandDispatch::Local(LocalCommand::Storage),
     },
     CliCommandSpec {
+        name: "function",
+        category: CommandCategory::ClusterAdmin,
+        summary: "Manage function schedule triggers through event source mappings",
+        usage_lines: crate::function_schedule::USAGE,
+        subcommands: &["schedule"],
+        default_output: OutputFormat::Json,
+        dispatch: CommandDispatch::Local(LocalCommand::Function),
+    },
+    CliCommandSpec {
         name: "vault",
         category: CommandCategory::ClusterAdmin,
         summary: "Manage gamja-id secrets, unseal, login, and env-injected runs",
@@ -556,6 +588,26 @@ pub const CLI_COMMANDS: &[CliCommandSpec] = &[
         subcommands: &["create", "list", "get", "delete"],
         default_output: OutputFormat::Json,
         dispatch: CommandDispatch::Local(LocalCommand::Kvstore),
+    },
+    CliCommandSpec {
+        name: "up",
+        category: CommandCategory::OperabilityLifecycle,
+        summary: "Bootstrap a local Docker Compose stack with automatic join tokens",
+        usage_lines: &[
+            "up [--profile default|ha|direct|autopilot] [--dir <state-dir>] [--with kvstore,rdb,...]",
+        ],
+        subcommands: &[],
+        default_output: OutputFormat::Table,
+        dispatch: CommandDispatch::Local(LocalCommand::Up),
+    },
+    CliCommandSpec {
+        name: "down",
+        category: CommandCategory::OperabilityLifecycle,
+        summary: "Stop a local Docker Compose stack and optionally remove volumes or state",
+        usage_lines: &["down [--volumes] [--purge] [--dir <state-dir>]"],
+        subcommands: &[],
+        default_output: OutputFormat::Table,
+        dispatch: CommandDispatch::Local(LocalCommand::Down),
     },
 ];
 
@@ -697,12 +749,16 @@ mod tests {
     fn all_enum_variants_are_listed_in_all_slices() {
         for &cmd in LocalCommand::ALL {
             match cmd {
+                LocalCommand::Function => {}
                 LocalCommand::Completions
                 | LocalCommand::Context
                 | LocalCommand::Storage
                 | LocalCommand::Probe
                 | LocalCommand::Vault
-                | LocalCommand::Kvstore => {}
+                | LocalCommand::Kvstore
+                | LocalCommand::Iam
+                | LocalCommand::Up
+                | LocalCommand::Down => {}
             }
         }
         for &cmd in RemoteCommand::ALL {

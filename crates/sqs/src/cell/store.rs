@@ -77,6 +77,15 @@ pub fn dedup_key(qhash: &[u8; 8], scope_key: &str, dedup_id: &str) -> Vec<u8> {
     k
 }
 
+pub(super) fn transfer_key(qhash: &[u8; 8], transfer_id: &str) -> Vec<u8> {
+    let mut key = dedup_prefix(qhash);
+    // FIFO keys have a 32-byte suffix. A longer suffix reserves a separate keyspace
+    // while keeping transfer markers in the existing expiry and queue purge scans.
+    key.push(b't');
+    key.extend_from_slice(blake3::hash(transfer_id.as_bytes()).as_bytes());
+    key
+}
+
 /// Pluggable multi-disk store router for SQS queue cell durability (mirroring `RdbStoreRouter`).
 pub trait SqsStoreRouter: Send + Sync {
     /// Atomically resolve and pin both the durable [`volume::Store`] and its shard-scoped
@@ -252,11 +261,12 @@ impl CellDurableStore {
             dkey,
             &StoredDedupRecordRef::from(drec),
             expected_dedup_raw,
-            head,
+            Some(head),
         )
     }
 
-    /// Zero-clone conditional commit of borrowed message and FIFO dedup records.
+    /// Zero-clone conditional commit of borrowed message and dedup records, with optional FIFO
+    /// group head CAS.
     pub fn put_message_with_dedup_ref(
         &self,
         qhash: &[u8; 8],
@@ -264,28 +274,37 @@ impl CellDurableStore {
         dkey: &[u8],
         drec: &StoredDedupRecordRef<'_>,
         expected_dedup_raw: Option<&[u8]>,
-        head: &GroupHeadCas<'_>,
+        head: Option<&GroupHeadCas<'_>>,
     ) -> SqsResult<bool> {
         let mkey = msg_key(qhash, msg.cell, msg.seq);
         let mval = encode_cell_record_ref(&CellKvRecordRef::Message(msg))
             .map_err(SqsError::from_model_error)?;
         let dval = encode_cell_record_ref(&CellKvRecordRef::Dedup(drec))
             .map_err(SqsError::from_model_error)?;
-        let hval = encode_cell_record_ref(&CellKvRecordRef::GroupHead(&head.next))
-            .map_err(SqsError::from_model_error)?;
-        self.commit_guarded_kv_ops(
-            u64::from_be_bytes(*qhash),
-            &[
-                (&mkey, None),
-                (dkey, expected_dedup_raw),
-                (head.key, head.expected_raw),
-            ],
-            &[
-                KvOp::Put(&mkey, &mval),
-                KvOp::Put(dkey, &dval),
-                KvOp::Put(head.key, &hval),
-            ],
-        )
+        let scope_id = u64::from_be_bytes(*qhash);
+        if let Some(head) = head {
+            let hval = encode_cell_record_ref(&CellKvRecordRef::GroupHead(&head.next))
+                .map_err(SqsError::from_model_error)?;
+            self.commit_guarded_kv_ops(
+                scope_id,
+                &[
+                    (&mkey, None),
+                    (dkey, expected_dedup_raw),
+                    (head.key, head.expected_raw),
+                ],
+                &[
+                    KvOp::Put(&mkey, &mval),
+                    KvOp::Put(dkey, &dval),
+                    KvOp::Put(head.key, &hval),
+                ],
+            )
+        } else {
+            self.commit_guarded_kv_ops(
+                scope_id,
+                &[(&mkey, None), (dkey, expected_dedup_raw)],
+                &[KvOp::Put(&mkey, &mval), KvOp::Put(dkey, &dval)],
+            )
+        }
     }
 
     /// Atomically commit `ops` only while every `(key, expected)` guard still holds (`None`
@@ -684,6 +703,9 @@ mod tests {
             visible_at_ms: 100,
             receive_count: 0,
             first_receive_ts_ms: None,
+            last_receive_ts_ms: None,
+            receipt_gen: 1,
+            move_claim: crate::cell::codec::MoveClaim::None,
             group_id: None,
             dedup_id: None,
             sequence_number: None,
@@ -741,6 +763,9 @@ mod tests {
             visible_at_ms: 1_000,
             receive_count: 0,
             first_receive_ts_ms: None,
+            last_receive_ts_ms: None,
+            receipt_gen: 1,
+            move_claim: crate::cell::codec::MoveClaim::None,
             group_id: Some("g1".into()),
             dedup_id: Some("dup-boundary".into()),
             sequence_number: Some(format!("{seq:020}")),

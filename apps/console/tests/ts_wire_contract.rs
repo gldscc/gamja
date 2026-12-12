@@ -560,6 +560,9 @@ fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplay
             dimensions: 1536,
             allow_local_loopback: false,
         }),
+        provider_id: None,
+        include_prefixes: Vec::new(),
+        include_suffixes: Vec::new(),
         max_object_bytes: 16 * 1024 * 1024,
         enabled: true,
         created_at_ms: SAMPLE_TS_MS - 3_600_000,
@@ -590,6 +593,7 @@ fn sample_auto_rag() -> Result<(AutoRagPolicy, AutoRagStatusReply, AutoRagReplay
             retry_count: 3,
             failed_at_ms: SAMPLE_TS_MS - 5_000,
         }],
+        dlq_next_cursor: None,
     };
     let replay = AutoRagReplayReply {
         policy_id: "kb-docs-sync".to_owned(),

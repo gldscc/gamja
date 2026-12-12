@@ -2,6 +2,8 @@
 
 use contracts::agent::NodeState;
 use model::{Error, Result};
+#[cfg(feature = "authority")]
+use std::sync::OnceLock;
 use std::{
     net::SocketAddr,
     sync::{
@@ -66,16 +68,66 @@ pub async fn bootstrap_gateway_mtls_async(
 /// Optional callback supplying additional Prometheus/OpenMetrics lines appended to `/metrics`.
 pub type ExtraMetricsProvider = Arc<dyn Fn() -> String + Send + Sync>;
 
+/// A bound probe listener whose readiness is published by the gateway after startup.
+#[cfg(feature = "authority")]
+pub struct GatewayProbes {
+    ready: Arc<AtomicBool>,
+    metrics: Option<MetricsServerHandle>,
+    extra_metrics: Arc<OnceLock<ExtraMetricsProvider>>,
+}
+
+#[cfg(feature = "authority")]
+impl GatewayProbes {
+    pub(crate) fn bind(metrics_bind: Option<SocketAddr>, pool: AgentPool) -> Result<Self> {
+        let ready = Arc::new(AtomicBool::new(false));
+        let extra_metrics = Arc::new(OnceLock::<ExtraMetricsProvider>::new());
+        let provider = Arc::clone(&extra_metrics);
+        let (metrics, _) = start_gateway_metrics_with_extra(
+            metrics_bind,
+            Arc::clone(&ready),
+            pool,
+            Some(Arc::new(move || {
+                provider.get().map_or_else(String::new, |render| render())
+            })),
+        )?;
+        Ok(Self {
+            ready,
+            metrics,
+            extra_metrics,
+        })
+    }
+
+    /// Install optional gateway-specific metrics and take ownership of the probe handles.
+    pub fn into_handles(
+        self,
+        extra_metrics: Option<ExtraMetricsProvider>,
+    ) -> (
+        Arc<AtomicBool>,
+        Option<MetricsServerHandle>,
+        Option<SocketAddr>,
+    ) {
+        if let Some(provider) = extra_metrics {
+            let _ = self.extra_metrics.set(provider);
+        }
+        let addr = self.metrics.as_ref().map(MetricsServerHandle::address);
+        (self.ready, self.metrics, addr)
+    }
+}
+
 struct GatewayMetricsSource {
     ready: Arc<AtomicBool>,
-    pool: AgentPool,
+    pool: Option<AgentPool>,
     extra_metrics: Option<ExtraMetricsProvider>,
 }
 
 impl MetricsSource for GatewayMetricsSource {
     fn snapshot(&self) -> MetricsSnapshot {
         let flag = self.ready.load(Ordering::Acquire);
-        let is_ready = flag && !self.pool.endpoints().is_empty();
+        let is_ready = flag
+            && self
+                .pool
+                .as_ref()
+                .is_none_or(|pool| !pool.endpoints().is_empty());
         MetricsSnapshot {
             ready: is_ready,
             fenced: false,
@@ -104,14 +156,15 @@ pub fn start_gateway_metrics(
     start_gateway_metrics_with_extra(metrics_bind, ready, pool, None)
 }
 
-/// Start the optional `:9090` probes/metrics server backed by `ready`, `pool.endpoints()`,
+/// Start the optional `:9090` probes/metrics server backed by `ready`, optional `pool.endpoints()`,
 /// and an optional `extra_metrics` OpenMetrics callback appended to `/metrics`.
 pub fn start_gateway_metrics_with_extra(
     metrics_bind: Option<SocketAddr>,
     ready: Arc<AtomicBool>,
-    pool: AgentPool,
+    pool: impl Into<Option<AgentPool>>,
     extra_metrics: Option<ExtraMetricsProvider>,
 ) -> Result<(Option<MetricsServerHandle>, Option<SocketAddr>)> {
+    let pool = pool.into();
     let metrics = if let Some(bind) = metrics_bind {
         Some(start_metrics_server(
             bind,

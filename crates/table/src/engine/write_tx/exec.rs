@@ -1,15 +1,18 @@
 //! Sharded write-transaction execution and commit orchestration for [`TableEngine`].
 
 use super::{
-    TableWriteTx,
+    StagedValue, TableWriteTx,
     combiner::{CombinableOpResult, QueuedWriteTask},
 };
-use crate::engine::{TableEngine, WriteContext, WriteOpKind};
+use crate::{
+    engine::{TableEngine, WriteContext, WriteOpKind, cold_runtime::cold_manifest_bytes},
+    keys::ColdManifestKind,
+};
 use contracts::{
     slab::{ExtentPtr, SlabPort},
     table::TableId,
 };
-use model::Result;
+use model::{Error, Result};
 use std::sync::Arc;
 
 pub(crate) struct PendingSlabRelease {
@@ -67,14 +70,20 @@ impl TableEngine {
         Ok(out)
     }
 
+    pub(super) fn begin_write_tx(&self) -> Result<TableWriteTx> {
+        let mut tx =
+            TableWriteTx::new(self.store.snapshot()?, self.cold_runtime.slab_port_cloned());
+        tx.multivec_cache = Some(Arc::clone(self.vector_registry.multivec_indexes()));
+        Ok(tx)
+    }
+
     pub(crate) fn run_write_tx_locked_deferred<T>(
         &self,
         table_id: TableId,
         ctx: &WriteContext,
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
     ) -> Result<(T, PendingSlabRelease)> {
-        let snap = self.store.snapshot()?;
-        let mut wtx = TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+        let mut wtx = self.begin_write_tx()?;
         let out = f(&mut wtx)?;
         let pending = self.commit_write_tx_locked_deferred(table_id, ctx, wtx)?;
         Ok((out, pending))
@@ -93,23 +102,76 @@ impl TableEngine {
             });
         }
         let pre_gen = wtx.snapshot_ref().map(|s| s.generation());
+        let _branch_preimage_guard = wtx
+            .snapshot_ref()
+            .is_some_and(|s| {
+                s.may_contain_prefix(branch::keys::PIN) || s.may_contain_prefix(branch::keys::TS)
+            })
+            .then(|| self.vector_registry.branch_deltas().begin_preimage_commit());
         self.stage_main_preimages_if_branched(&mut wtx)?;
         let (hybrid_added, hybrid_removed) = wtx.take_hybrid_extent_delta();
         let (payload_deltas, multivec_deltas) = wtx.take_hybrid_deltas();
         let touched_deltas = wtx.take_touched_vec_deltas();
         let mut delta_guard = VecDeltaWriteGuard::enter(self, &touched_deltas);
-        let encoded = wtx.encode_tkv1()?;
-        wtx.drop_snapshot();
-        if !self.bridge.commit_kv_ops(table_id, &encoded)? {
-            if matches!(
-                ctx.kind,
-                WriteOpKind::CreateTable | WriteOpKind::DeleteTable | WriteOpKind::MigrateTable
-            ) {
-                wtx.apply_to_store_cow(&self.store, self.write_timeout)?;
-            } else {
-                wtx.apply_to_store(&self.store, self.write_timeout)?;
+        let mut cold_changes = Vec::new();
+        for (key, entry) in &wtx.staged {
+            if let Some(kind) = ColdManifestKind::from_key(key) {
+                let bytes = match entry {
+                    StagedValue::Put {
+                        cold_manifest_bytes: Some(bytes),
+                        ..
+                    } => *bytes,
+                    StagedValue::Put { bytes, .. } => {
+                        cold_manifest_bytes(kind, wtx.slab_port(), bytes)?
+                    }
+                    StagedValue::Delete => 0,
+                };
+                cold_changes.push((key.clone(), bytes));
             }
         }
+        let encoded = wtx.encode_tkv1()?;
+        wtx.drop_snapshot();
+        self.bridge
+            .commit_kv_ops(table_id, &encoded)
+            .and_then(|replicated| {
+                if replicated {
+                    return Ok(());
+                }
+                if matches!(
+                    ctx.kind,
+                    WriteOpKind::CreateTable
+                        | WriteOpKind::UpdateTableSchema
+                        | WriteOpKind::DeleteTable
+                        | WriteOpKind::MigrateTable
+                ) {
+                    wtx.apply_to_store_cow(&self.store, self.write_timeout)
+                } else {
+                    wtx.apply_to_store(&self.store, self.write_timeout)
+                        .map_err(|error| {
+                            if matches!(
+                                ctx.kind,
+                                WriteOpKind::BatchWrite | WriteOpKind::TransactWrite
+                            ) {
+                                error
+                            } else {
+                                volume::AppendedPageBudgetExceeded::into_resource_exhausted(error)
+                            }
+                        })
+                }
+            })
+            .inspect_err(|err| {
+                if matches!(ctx.kind, WriteOpKind::VectorDirectoryMigration)
+                    && matches!(err, Error::OutcomeUnknown(_))
+                {
+                    // Replay may publish the staged directory and its old-extent release intent.
+                    // An unapplied commit leaves a staged reference on retry until
+                    // https://github.com/sigee-hub/gamja/issues/1612.
+                    let _ = wtx.staged_extents.disarm_after_kv_commit();
+                }
+            })?;
+        // Write shards keep commits and accounting updates ordered for each manifest.
+        self.cold_runtime
+            .record_local_cold_index_bytes(cold_changes);
         let slab = Arc::clone(wtx.slab_port_arc());
         let ptrs = wtx.commit_slab_actions();
         self.apply_hybrid_deltas(&payload_deltas, &multivec_deltas);

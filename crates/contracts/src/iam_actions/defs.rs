@@ -28,6 +28,8 @@ pub mod s3 {
     pub const DELETE_BUCKET_POLICY: &str = "s3:DeleteBucketPolicy";
     pub const GET_BUCKET_NOTIFICATION: &str = "s3:GetBucketNotification";
     pub const PUT_BUCKET_NOTIFICATION: &str = "s3:PutBucketNotification";
+    pub const GET_BUCKET_AUTO_INDEX: &str = "s3:GetBucketAutoIndex";
+    pub const PUT_BUCKET_AUTO_INDEX: &str = "s3:PutBucketAutoIndex";
 }
 
 /// Canonical Amazon SQS IAM action identifiers.
@@ -86,6 +88,10 @@ pub mod dynamodb {
     pub const BATCH_WRITE_ITEM: &str = "dynamodb:BatchWriteItem";
     pub const TRANSACT_GET_ITEMS: &str = "dynamodb:TransactGetItems";
     pub const TRANSACT_WRITE_ITEMS: &str = "dynamodb:TransactWriteItems";
+    pub const LIST_STREAMS: &str = "dynamodb:ListStreams";
+    pub const DESCRIBE_STREAM: &str = "dynamodb:DescribeStream";
+    pub const GET_SHARD_ITERATOR: &str = "dynamodb:GetShardIterator";
+    pub const GET_RECORDS: &str = "dynamodb:GetRecords";
 }
 
 /// Canonical internal SPIFFE mTLS peer-to-peer RPC actions.
@@ -251,6 +257,8 @@ pub mod lambda {
     pub const ADD_PERMISSION: &str = "lambda:AddPermission";
     pub const REMOVE_PERMISSION: &str = "lambda:RemovePermission";
     pub const GET_POLICY: &str = "lambda:GetPolicy";
+    pub const LIST_DEAD_LETTERS: &str = "lambda:ListDeadLetters";
+    pub const REDRIVE_DEAD_LETTERS: &str = "lambda:RedriveDeadLetters";
 }
 
 /// Canonical Amazon ECR IAM action identifiers (evaluated against canonical
@@ -276,6 +284,9 @@ pub mod ecr {
 /// Canonical IAM directory and identity management action identifiers.
 pub mod iam {
     pub const ALL: &str = "iam:*";
+    pub const GET_NAMESPACE: &str = "iam:GetNamespace";
+    pub const GET_POLICY: &str = "iam:GetPolicy";
+    pub const GET_ROLE_POLICY: &str = "iam:GetRolePolicy";
     pub const CREATE_USER: &str = "iam:CreateUser";
     pub const CREATE_GROUP: &str = "iam:CreateGroup";
     pub const ADD_USER_TO_GROUP: &str = "iam:AddUserToGroup";
@@ -283,6 +294,8 @@ pub mod iam {
     pub const MANAGE_EMAIL_SETTINGS: &str = "iam:ManageEmailSettings";
     pub const SIMULATE_PRINCIPAL_POLICY: &str = "iam:SimulatePrincipalPolicy";
     pub const PASS_ROLE: &str = "iam:PassRole";
+    pub const LIST_ACCESS_DENIALS: &str = "iam:ListAccessDenials";
+    pub const GET_ACCESS_DENIAL: &str = "iam:GetAccessDenial";
 }
 
 /// Canonical Gamja KVStore (AWS ElastiCache alias) IAM action identifiers.

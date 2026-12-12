@@ -27,7 +27,7 @@ use std::sync::{
 /// new TableId changes the key schema (either partition key or sort key), preserving authz.
 #[test]
 fn stale_table_id_retry_rejects_changed_key_schema_under_authz_lock() {
-    let admission = TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+    let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
 
     // Case A: Replacement changes partition key (`tenant_id` -> `other_pk`) under a new TableId.
     let storage_pk = Arc::new(FencedMemStorage::new());
@@ -224,7 +224,7 @@ fn pinned_executor_fails_closed_when_table_or_scan_port_does_not_support_fencing
         assert_eq!(err.code, DynamoErrorCode::InternalServerError);
     }
 
-    let admission = TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+    let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
     let coord = TransactCoordinator::new(Arc::clone(&pinned) as Arc<dyn PartitionExecutor>);
     let put_err = dispatch_target(
         "DynamoDB_20120810.PutItem",
@@ -298,7 +298,7 @@ fn query_and_batch_ops_refresh_on_mismatch_and_pin_against_concurrent_invalidati
 
 #[test]
 fn upgraded_gateway_fences_pre_upgrade_zero_incarnation_and_rejects_v2_recreation() {
-    let admission = TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+    let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
 
     // Simulate a pre-upgrade table decoded from v1 bytes (`incarnation: 0`).
     let mut legacy_v1 = schema_with_keys(42, "orders", "tenant_id", None, 1_700_000_000_000);

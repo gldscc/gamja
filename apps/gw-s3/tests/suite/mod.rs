@@ -1,3 +1,4 @@
+mod denial_latency;
 mod edge;
 mod forwarded;
 mod shield_and_outbox;
@@ -37,6 +38,8 @@ struct TestMtls {
     function_cert: Vec<u8>,
     function_key: Vec<u8>,
     client_tls_dir: std::path::PathBuf,
+    console_cert: Vec<u8>,
+    console_key: Vec<u8>,
 }
 
 impl TestMtls {
@@ -97,6 +100,7 @@ fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
     let (cli_cert, cli_key) = issue(11, pki::PeerRole::GatewayS3, "gw-s3-1")?;
     let (edge_cert, edge_key) = issue(12, pki::PeerRole::Edge, "edge-1")?;
     let (function_cert, function_key) = issue(13, pki::PeerRole::GatewayFunction, "gw-function-1")?;
+    let (console_cert, console_key) = issue(14, pki::PeerRole::Console, "console-1")?;
     let client_tls_dir = dir.join("client-tls");
     write_pki_files_atomic(&client_tls_dir, &ca, &cli_cert, &cli_key)?;
     Ok(TestMtls {
@@ -108,6 +112,8 @@ fn test_mtls_bundle(dir: &std::path::Path) -> Result<TestMtls> {
         function_cert,
         function_key,
         client_tls_dir,
+        console_cert,
+        console_key,
     })
 }
 
@@ -440,6 +446,7 @@ struct Harness {
     agent: ServerHandle,
     gw: S3GatewayNode,
     seed_auth: Arc<auth::Authority>,
+    console_tables: PlatformTableClient,
     client: transport::http_client::HttpClient,
     edge_tls: gateway_kit::http::ClusterTlsSlot,
     function_client: transport::http_client::HttpClient,
@@ -499,12 +506,18 @@ impl Harness {
         );
         adjust(&mut cfg);
         let gw = S3GatewayNode::start(cfg).await?;
+        let console_tables = transport::AgentPool::direct(
+            transport::AgentEndpoint::direct(agent.address()),
+            transport::AgentPoolConfig::mtls(&mtls.ca, &mtls.console_cert, &mtls.console_key)?,
+        )?
+        .platform_tables();
         let principal = format!("static:{ak}");
         Ok(Self {
             _dir: dir,
             agent,
             gw,
             seed_auth,
+            console_tables,
             client: mtls.edge_client(),
             edge_tls: mtls.edge_slot(),
             function_client: mtls.function_client(),

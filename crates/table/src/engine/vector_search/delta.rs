@@ -1,6 +1,7 @@
 use crate::{
     engine::{
-        codec::decode_vec_delta_into, hybrid::cache::resolve_doc_id_from_snap,
+        codec::{decode_vec_delta_into, snapshot_row_is_visible},
+        hybrid::cache::resolve_doc_id_from_snap,
         store_io::scan_snapshot_prefix,
     },
     keys,
@@ -194,6 +195,7 @@ pub(super) struct DeltaQuerySpec<'a> {
     pub(super) cap: usize,
     pub(super) target_pk: Option<&'a KeyScalar>,
     pub(super) bitset: Option<&'a DocBitset>,
+    pub(super) check_visibility: bool,
 }
 
 pub(super) struct DeltaScanOutput<'a> {
@@ -236,6 +238,12 @@ pub(super) fn scan_hot_vec_delta(
             if let Some(bs) = spec.bitset
                 && !resolve_doc_id_from_snap(snap, spec.table_id, &key)?
                     .is_some_and(|id| bs.contains(id))
+            {
+                out.shadowed.insert(key);
+                return Ok(true);
+            }
+            if spec.check_visibility
+                && !snapshot_row_is_visible(snap, &keys::row_key(spec.table_id, &key)?)?
             {
                 out.shadowed.insert(key);
                 return Ok(true);

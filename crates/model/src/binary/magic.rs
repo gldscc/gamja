@@ -94,6 +94,14 @@ define_magics! {
     AutoRagDlqEntry => b"GJRAGD01",
     /// Auto-RAG DLQ full record sealed binary frame (`crates/contracts/src/auto_rag/codec/dlq.rs`).
     AutoRagDlqRecord => b"GJRAGR01",
+    /// Auto-RAG bucket auto-index job state sealed binary record (`crates/contracts/src/auto_rag/codec/job.rs`).
+    AutoRagJob => b"GJRAGJ01",
+    /// Auto-RAG bucket table creation intent.
+    AutoRagCreation => b"GJRAGC01",
+    /// Auto-RAG key-ordered document metadata sealed binary record (`crates/contracts/src/auto_rag/codec/job.rs`).
+    AutoRagDoc => b"GJRAGM01",
+    /// Table catalog generation metadata sealed binary record (`crates/contracts/src/table/schema/table_def.rs`).
+    TableGeneration => b"GJTG0001",
     /// Branch overlay receipt-tagged value prefix (`crates/contracts/src/branch.rs`).
     BranchReceipt => b"\x82BR_RCPT\0",
     /// S3 object binary metadata header (`crates/contracts/src/object_meta.rs`).
@@ -150,6 +158,8 @@ define_magics! {
     TableLockRecord => b"GJTL01",
     /// Table CDC record (`crates/table/src/engine/codec/tx_cdc.rs`).
     TableCdcRecord => b"GJCD01",
+    /// Table stream generation metadata (`crates/table/src/engine/stream_gen.rs`).
+    TableStreamGenerations => b"GJSG01",
     /// Table hybrid multi-vector document record (`crates/table/src/engine/hybrid/codec/multivec.rs`).
     TableMultivecDoc => b"GJMV01",
     /// Table hybrid payload document record (`crates/table/src/engine/hybrid/codec/payload.rs`).
@@ -242,6 +252,8 @@ define_magics! {
     AutoRagRpcWire => b"GJRGW1",
     /// Shield `:7000` RPC wire header (`crates/contracts/src/shield/rpc.rs`).
     ShieldRpcWire => b"GJSHW1",
+    /// Live CloudEvents `:7000` RPC wire header (`crates/contracts/src/events/live_ring.rs`).
+    LiveEventsRpcWire => b"GJEVW1",
     /// Shield quarantine record sealed binary frame (`crates/contracts/src/shield/codec.rs`).
     ShieldQuarantineRecord => b"GJSHQ1",
 
@@ -395,7 +407,7 @@ mod tests {
                 "duplicate byte sequence for {magic:?}"
             );
         }
-        assert_eq!(Magic::ALL.len(), 113);
+        assert_eq!(Magic::ALL.len(), 119);
     }
 
     #[test]

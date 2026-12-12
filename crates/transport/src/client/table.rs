@@ -4,19 +4,20 @@
 use super::{ClientConfig, Connection};
 use crate::{server::TableSplitPort, wire::table as table_wire};
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
-    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-    DeleteItemResp, EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq,
-    GetItemResp, HybridQueryReq, HybridQueryResp, MAX_PLATFORM_WIRE_FRAME_BYTES,
-    MAX_WIRE_FRAME_BYTES, MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
-    PartitionDirectorySnapshot, PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp,
-    PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq,
-    ScanResp, StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName,
-    TablePort, TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSpec,
+    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+    EnsurePlatformTablesReply, EnsurePlatformTablesRequest, GetItemReq, GetItemResp,
+    HybridQueryReq, HybridQueryResp, MAX_PLATFORM_WIRE_FRAME_BYTES, MAX_WIRE_FRAME_BYTES,
+    MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
+    PartitionRange, PlatformTableEnsurePort, PollCdcReq, PollCdcResp, PrepareTransactReq,
+    PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
+    StreamConsumerPort, TableDdlPort, TableId, TableMetricsSnapshot, TableName, TablePort,
+    TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate, TableSpec,
     TableWireVersion, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
     VectorQueryReq, VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
-    decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
-    encode_platform_rpc_request_versioned, encode_rpc_request, encode_rpc_request_versioned,
+    decode_platform_rpc_response_versioned, decode_rpc_response, decode_rpc_response_versioned,
+    encode_ensure_platform_tables_request, encode_platform_rpc_request_versioned,
+    encode_rpc_request, encode_rpc_request_versioned,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -48,7 +49,7 @@ impl TableClient {
 
     pub(crate) fn from_connection(connection: Connection) -> Self {
         Self {
-            connection: connection.with_table_wire_version(TableWireVersion::V2),
+            connection: connection.with_table_wire_version(TableWireVersion::V3),
             is_platform: false,
             schema_fences: Arc::from([]),
         }
@@ -83,7 +84,11 @@ impl TableClient {
             };
             &fenced
         };
-        self.send_op_versioned(wire_req, TableWireVersion::V2)
+        let version = match req {
+            TableRpcRequest::PollCdc(_) => TableWireVersion::V4,
+            _ => TableWireVersion::V3,
+        };
+        self.send_op_versioned(wire_req, version)
     }
 
     fn send_op_versioned(
@@ -91,7 +96,7 @@ impl TableClient {
         wire_req: &TableRpcRequest,
         version: TableWireVersion,
     ) -> Result<TableRpcResponse> {
-        let conn = if version == TableWireVersion::V2 {
+        let conn = if version == TableWireVersion::V3 {
             self.connection.clone()
         } else {
             self.connection.with_table_wire_version(version)
@@ -103,11 +108,11 @@ impl TableClient {
                 payload,
                 MAX_PLATFORM_WIRE_FRAME_BYTES,
             )?;
-            decode_platform_rpc_response(&raw)
+            decode_platform_rpc_response_versioned(&raw, version)
         } else {
             let payload = encode_rpc_request_versioned(wire_req, version)?;
             let raw = conn.raw_binary(table_wire::PATH_OP, payload, MAX_WIRE_FRAME_BYTES)?;
-            decode_rpc_response(&raw)
+            decode_rpc_response_versioned(&raw, version)
         }
     }
 
@@ -286,13 +291,6 @@ impl StreamConsumerPort for TableClient {
         }
     }
 
-    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
-        match self.call_op(&TableRpcRequest::AckCdc(*req))? {
-            TableRpcResponse::Ack => Ok(()),
-            _ => Err(unexpected_resp()),
-        }
-    }
-
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {
         match self.call_op(&TableRpcRequest::ApplyGsiBatch(req.clone()))? {
             TableRpcResponse::Ack => Ok(()),
@@ -454,6 +452,22 @@ impl PlatformTableEnsurePort for TableClient {
 }
 
 impl TableDdlPort for TableClient {
+    fn update_table_schema(
+        &self,
+        table_id: TableId,
+        expected_schema_version: u64,
+        update: &TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        match self.call_op(&TableRpcRequest::UpdateTableSchema {
+            table_id,
+            expected_schema_version,
+            update: update.clone(),
+        })? {
+            TableRpcResponse::TableSchema(schema) if schema.id == table_id => Ok(*schema),
+            _ => Err(unexpected_resp()),
+        }
+    }
+
     fn create_table(&self, spec: &TableSpec) -> Result<TableSchema> {
         spec.validate()?;
         match self.call_op(&TableRpcRequest::CreateTable(Box::new(spec.clone())))? {

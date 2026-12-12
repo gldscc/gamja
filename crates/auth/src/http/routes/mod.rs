@@ -53,6 +53,11 @@ impl Authority {
             | ("POST", "/auth/logout")
             | ("POST", "/auth/admin/disable")
             | ("POST", "/auth/revoke") => self.handle_session_route(request, &ctx).await,
+            ("GET", "/auth/v1/denials") => self.handle_list_denials(ctx.query, ctx.cookie).await,
+            ("GET", p) if p.starts_with("/auth/v1/denials/") => {
+                let request_id = p.strip_prefix("/auth/v1/denials/").unwrap_or("");
+                self.handle_get_denial(request_id, ctx.cookie).await
+            }
             (_, p) if p.starts_with("/auth/v1/authz/") => {
                 self.handle_authz_route(
                     ctx.method, ctx.path, ctx.query, ctx.cookie, ctx.csrf, request,

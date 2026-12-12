@@ -561,7 +561,51 @@ mod tests {
         let (auth, _) = gate_delegated_request(&authority, &make_cfg(fresh_ok), &authed_req())
             .await
             .expect("fresh admin session must pass PATCH static-key gate");
+
         assert!(auth.is_some());
+
+        for path in ["/auth/v1/denials", "/auth/v1/denials/01JEXAMPLE"] {
+            assert_eq!(
+                resolve_route_requirement(&Method::GET, path, ""),
+                Some(ResolvedRequirement::Authenticated)
+            );
+            let req = Request::get(path)
+                .header("cookie", format!("gamja_session={}", sess.cookie))
+                .body(())
+                .unwrap();
+            let stale = SecuritySyncTracker::new(0, DEFAULT_SECURITY_MAX_STALENESS_MS);
+            assert_eq!(
+                gate_delegated_request(&authority, &make_cfg(stale), &req)
+                    .await
+                    .expect_err("unsynced security state must block access to denials")
+                    .status(),
+                401
+            );
+            let fresh = make_cfg(SecuritySyncTracker::new(
+                model::time::now_ms(),
+                DEFAULT_SECURITY_MAX_STALENESS_MS,
+            ));
+            assert!(
+                gate_delegated_request(&authority, &fresh, &req)
+                    .await
+                    .unwrap()
+                    .0
+                    .is_some()
+            );
+
+            let cookie_name = contracts::headers::CONSOLE_SESSION_COOKIE;
+            let forged = Request::get(path)
+                .header("cookie", format!("{cookie_name}=forged"))
+                .body(())
+                .unwrap();
+            assert_eq!(
+                gate_delegated_request(&authority, &fresh, &forged)
+                    .await
+                    .expect_err("forged session cookies must be rejected on denial routes")
+                    .status(),
+                401
+            );
+        }
     }
 
     #[test]

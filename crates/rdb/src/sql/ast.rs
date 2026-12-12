@@ -318,4 +318,5 @@ pub enum Expr {
         distinct: bool,
     },
     Array(Vec<Expr>),
+    Row(Vec<Expr>),
 }

@@ -1359,3 +1359,378 @@ fn b11_rejected_commands_leave_zero_partial_table_writes() {
         );
     }
 }
+
+#[test]
+fn update_table_schema_compare_and_swap_replays_identically() {
+    use contracts::table::{StreamSpecification, StreamViewType, TableSchemaUpdate};
+    let leader_dir = tempdir().unwrap();
+    let follower_dir = tempdir().unwrap();
+    let group = ReplicaGroupId([9; 16]);
+    let leader = ControllerStore::open(leader_dir.path(), group, ReplicaId([1; 16])).unwrap();
+    let follower = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
+    let replicate = |cmd: &Cmd| {
+        let batch = leader.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        follower.handle_replicate_batch(&batch).unwrap();
+        let outcome = leader
+            .apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        follower.apply_committed_up_to(batch.last_order()).unwrap();
+        outcome
+    };
+    let rg = ReplicaGroupId([0x21; 16]);
+    let agent = de::<AgentRecord>(&agent_json(1, "primary", Some(rg)));
+    replicate(&de::<Cmd>(&format!(
+        r#"{{"cmd":"upsert_agent","record":{}}}"#,
+        serde_json::to_string(&agent).unwrap()
+    )))
+    .into_result()
+    .unwrap();
+    let tid = leader.allocate_table_id().unwrap();
+    let schema = de::<TableSchema>(&schema_json(tid.get(), "stream-table"));
+    let directory = PartitionDirectorySnapshot {
+        table_id: tid,
+        epoch: 1,
+        partitions: vec![contracts::table::PartitionRange {
+            id: leader.allocate_partition_id(),
+            table_id: tid,
+            start_key: vec![],
+            end_key: None,
+            group_id: rg,
+            epoch: 1,
+        }],
+    };
+    replicate(&Cmd::CreateTable {
+        schema: Box::new(schema),
+        directory: Box::new(directory),
+        replica_groups: vec![],
+        audit: None,
+    })
+    .into_result()
+    .unwrap();
+    let update = TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::NewImage),
+        label_ms: 1234,
+    });
+    // Phase 1: UpdateTableSchema stages a durable TableSchemaPublication without activating
+    // table_catalog yet, so DescribeTable never reports streams active before primary fan-out.
+    replicate(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 0,
+        update: update.clone(),
+    })
+    .into_result()
+    .unwrap();
+    assert_eq!(
+        leader.get_table_by_id(tid).unwrap().unwrap().schema_version,
+        0
+    );
+    assert!(
+        !leader
+            .get_table_by_id(tid)
+            .unwrap()
+            .unwrap()
+            .stream_enabled()
+    );
+    let pending = leader
+        .get_table_schema_publication(tid)
+        .expect("pending schema publication must be durable");
+    assert_eq!(pending.target_schema.schema_version, 1);
+    assert!(pending.target_schema.stream_enabled());
+    assert_eq!(
+        follower.get_table_schema_publication(tid),
+        Some(pending.clone())
+    );
+    assert_parity(&leader);
+    assert_parity(&follower);
+
+    // Identical retry while pending is idempotent; conflicting update while pending fails closed.
+    let rev_while_pending = leader.raft_meta().revision;
+    replicate(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 0,
+        update: update.clone(),
+    })
+    .into_result()
+    .unwrap();
+    assert_eq!(leader.raft_meta().revision, rev_while_pending);
+    let conflicting_update = TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::KeysOnly),
+        label_ms: 2345,
+    });
+    assert!(matches!(
+        replicate(&Cmd::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 0,
+            update: conflicting_update,
+        })
+        .into_result(),
+        Err(Error::Conflict(_))
+    ));
+
+    // Pending schema publication survives follower reopen identically before completion.
+    drop(follower);
+    let follower = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
+    assert_eq!(follower.get_table_schema_publication(tid), Some(pending));
+    assert_eq!(
+        follower
+            .get_table_by_id(tid)
+            .unwrap()
+            .unwrap()
+            .schema_version,
+        0
+    );
+
+    // Phase 2: CompleteTableSchemaPublication activates table_catalog atomically and clears pending.
+    let replicate2 = |cmd: &Cmd| {
+        let batch = leader.stage_leader_batch(AuthorityTerm(1), cmd).unwrap();
+        follower.handle_replicate_batch(&batch).unwrap();
+        let outcome = leader
+            .apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        follower.apply_committed_up_to(batch.last_order()).unwrap();
+        outcome
+    };
+    replicate2(&Cmd::CompleteTableSchemaPublication {
+        table_id: tid,
+        schema_version: 1,
+        expected_directory_epoch: 1,
+    })
+    .into_result()
+    .unwrap();
+    assert!(leader.get_table_schema_publication(tid).is_none());
+    assert!(follower.get_table_schema_publication(tid).is_none());
+    let expected = leader.get_table_by_id(tid).unwrap().unwrap();
+    assert_eq!(expected.schema_version, 1);
+    assert!(expected.stream_enabled());
+    assert_eq!(
+        follower.get_table_by_id(tid).unwrap(),
+        Some(expected.clone())
+    );
+    let revision = leader.raft_meta().revision;
+    // Duplicate CompleteTableSchemaPublication is idempotent.
+    replicate2(&Cmd::CompleteTableSchemaPublication {
+        table_id: tid,
+        schema_version: 1,
+        expected_directory_epoch: 1,
+    })
+    .into_result()
+    .unwrap();
+    assert_eq!(leader.raft_meta().revision, revision);
+    assert!(matches!(
+        replicate2(&Cmd::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 0,
+            update: update.clone()
+        })
+        .into_result(),
+        Err(Error::Conflict(_))
+    ));
+    replicate2(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 1,
+        update,
+    })
+    .into_result()
+    .unwrap();
+    assert_eq!(leader.raft_meta().revision, revision);
+    assert_eq!(leader.get_table_by_id(tid).unwrap(), Some(expected.clone()));
+    assert_eq!(
+        follower.get_table_by_id(tid).unwrap(),
+        Some(expected.clone())
+    );
+    assert_parity(&leader);
+    assert_parity(&follower);
+
+    // A disable publishes v2 to the catalog before its primary fan-out completes.
+    let disable = TableSchemaUpdate::SetStreamSpecification(StreamSpecification {
+        enabled: false,
+        view_type: None,
+        label_ms: 0,
+    });
+    replicate2(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 1,
+        update: disable.clone(),
+    })
+    .into_result()
+    .unwrap();
+    let disabled = leader.get_table_by_id(tid).unwrap().unwrap();
+    assert_eq!(disabled.schema_version, 2);
+    assert!(!disabled.stream_enabled());
+    let pending = leader.get_table_schema_publication(tid).unwrap();
+    assert_eq!(pending.target_schema, disabled);
+    let catalog = leader.snapshot.load_full().catalog.clone();
+    let meta = leader.raft_meta();
+
+    // The prior version cannot drive even an identical disable: it is stale.
+    assert!(matches!(
+        replicate2(&Cmd::UpdateTableSchema {
+            table_id: tid,
+            expected_schema_version: 1,
+            update: disable.clone(),
+        })
+        .into_result(),
+        Err(Error::Conflict(_))
+    ));
+    for store in [&leader, &follower] {
+        assert_eq!(store.raft_meta().revision, meta.revision);
+        assert_eq!(store.raft_meta().domain_revisions, meta.domain_revisions);
+        assert_eq!(store.snapshot.load_full().catalog, catalog);
+        assert_parity(store);
+    }
+
+    // An idempotent request at the actual committed version is accepted
+    // without mutating either the pending publication or the revision.
+    replicate2(&Cmd::UpdateTableSchema {
+        table_id: tid,
+        expected_schema_version: 2,
+        update: disable,
+    })
+    .into_result()
+    .unwrap();
+    for store in [&leader, &follower] {
+        assert_eq!(store.raft_meta().revision, meta.revision);
+        assert_eq!(store.raft_meta().domain_revisions, meta.domain_revisions);
+        assert_eq!(store.snapshot.load_full().catalog, catalog);
+        assert_eq!(
+            store.get_table_schema_publication(tid),
+            Some(pending.clone())
+        );
+        assert_parity(store);
+    }
+
+    // The autonomous completion command does not depend on a stale CAS.
+    replicate2(&Cmd::CompleteTableSchemaPublication {
+        table_id: tid,
+        schema_version: 2,
+        expected_directory_epoch: 1,
+    })
+    .into_result()
+    .unwrap();
+    for store in [&leader, &follower] {
+        assert_eq!(store.get_table_by_id(tid).unwrap(), Some(disabled.clone()));
+        assert!(store.get_table_schema_publication(tid).is_none());
+        assert_parity(store);
+    }
+    drop(follower);
+    let reopened = ControllerStore::open(follower_dir.path(), group, ReplicaId([2; 16])).unwrap();
+    assert_eq!(reopened.get_table_by_id(tid).unwrap(), Some(disabled));
+    assert!(reopened.get_table_schema_publication(tid).is_none());
+    assert_eq!(reopened.raft_meta().revision, leader.raft_meta().revision);
+    assert_parity(&reopened);
+}
+
+#[test]
+fn batched_schema_stage_then_delete_keeps_catalog_snapshot_in_raft_order() {
+    use contracts::table::{StreamSpecification, StreamViewType, TableSchemaUpdate};
+    let dir = tempdir().unwrap();
+    let group = ReplicaGroupId([9; 16]);
+    let replica = ReplicaId([1; 16]);
+    let store = ControllerStore::open(dir.path(), group, replica).unwrap();
+    let rg = ReplicaGroupId([0x21; 16]);
+    let agent = de::<AgentRecord>(&agent_json(1, "primary", Some(rg)));
+    apply(
+        &store,
+        &de::<Cmd>(&format!(
+            r#"{{"cmd":"upsert_agent","record":{}}}"#,
+            serde_json::to_string(&agent).unwrap()
+        )),
+    );
+
+    // Exercise both activation orderings: enable only stages the pending row;
+    // disable also changes the advertised table descriptor before fan-out.
+    for initially_enabled in [false, true] {
+        let tid = store.allocate_table_id().unwrap();
+        let name = format!("stage-delete-{tid}");
+        let mut schema = de::<TableSchema>(&schema_json(tid.get(), &name));
+        if initially_enabled {
+            schema.stream_specification = Some(StreamSpecification {
+                enabled: true,
+                view_type: Some(StreamViewType::NewImage),
+                label_ms: 1234,
+            });
+        }
+        let directory = PartitionDirectorySnapshot {
+            table_id: tid,
+            epoch: 1,
+            partitions: vec![contracts::table::PartitionRange {
+                id: store.allocate_partition_id(),
+                table_id: tid,
+                start_key: vec![],
+                end_key: None,
+                group_id: rg,
+                epoch: 1,
+            }],
+        };
+        apply(
+            &store,
+            &Cmd::CreateTable {
+                schema: Box::new(schema),
+                directory: Box::new(directory),
+                replica_groups: vec![],
+                audit: None,
+            },
+        );
+        assert!(store.get_table_by_id(tid).unwrap().is_some());
+        let batch = store
+            .stage_leader_batch(
+                AuthorityTerm(1),
+                &Cmd::Batch {
+                    commands: vec![
+                        Cmd::UpdateTableSchema {
+                            table_id: tid,
+                            expected_schema_version: 0,
+                            update: TableSchemaUpdate::SetStreamSpecification(
+                                StreamSpecification {
+                                    enabled: !initially_enabled,
+                                    view_type: (!initially_enabled)
+                                        .then_some(StreamViewType::NewImage),
+                                    label_ms: if initially_enabled { 0 } else { 1234 },
+                                },
+                            ),
+                        },
+                        Cmd::DeleteTable {
+                            table_name: name,
+                            audit: None,
+                        },
+                    ],
+                },
+            )
+            .unwrap();
+        let outcome = store
+            .apply_committed_up_to(batch.last_order())
+            .unwrap()
+            .pop()
+            .unwrap()
+            .1;
+        match outcome {
+            super::commands::ApplyOutcome::Batch(items) => {
+                assert_eq!(items.len(), 2);
+                for item in items {
+                    item.into_result().unwrap();
+                }
+            }
+            other => panic!("expected a Raft batch outcome, got {other:?}"),
+        }
+        assert!(store.get_table_by_id(tid).unwrap().is_none());
+        assert!(store.get_partition_directory(tid).unwrap().is_none());
+        assert!(store.get_table_schema_publication(tid).is_none());
+        assert!(store.list_table_schema_publications().is_empty());
+        assert_parity(&store);
+    }
+
+    let live = store.snapshot.load_full();
+    drop(store);
+    let reopened = ControllerStore::open(dir.path(), group, replica).unwrap();
+    assert_eq!(*live, *reopened.snapshot.load_full());
+    assert!(reopened.list_table_schema_publications().is_empty());
+    assert_parity(&reopened);
+}

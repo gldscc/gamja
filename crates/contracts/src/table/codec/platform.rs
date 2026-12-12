@@ -15,7 +15,7 @@ use model::Result;
 
 /// Encodes a `TableRpcRequest` for `PlatformManaged` tables using the `16 MiB` item bound.
 pub fn encode_platform_rpc_request(req: &TableRpcRequest) -> Result<Vec<u8>> {
-    encode_platform_rpc_request_versioned(req, TableWireVersion::V2)
+    encode_platform_rpc_request_versioned(req, TableWireVersion::V3)
 }
 
 /// Encodes a `TableRpcRequest` for `PlatformManaged` tables using an explicit [`TableWireVersion`].
@@ -47,7 +47,7 @@ pub fn decode_platform_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
 
 /// Encodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
 pub fn encode_platform_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
-    encode_platform_rpc_response_versioned(resp, TableWireVersion::V2)
+    encode_platform_rpc_response_versioned(resp, TableWireVersion::V4)
 }
 
 /// Encodes a `TableRpcResponse` for `PlatformManaged` tables using an explicit [`TableWireVersion`].
@@ -68,12 +68,27 @@ pub fn encode_platform_rpc_response_versioned(
 
 /// Decodes a `TableRpcResponse` for `PlatformManaged` tables using the `16 MiB` item bound.
 pub fn decode_platform_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
+    decode_platform_rpc_response_with_version(bytes, None)
+}
+
+/// Decodes a platform response and requires generation metadata for a V4 CDC poll.
+pub fn decode_platform_rpc_response_versioned(
+    bytes: &[u8],
+    version: TableWireVersion,
+) -> Result<TableRpcResponse> {
+    decode_platform_rpc_response_with_version(bytes, Some(version))
+}
+
+fn decode_platform_rpc_response_with_version(
+    bytes: &[u8],
+    version: Option<TableWireVersion>,
+) -> Result<TableRpcResponse> {
     decode_framed_with_limits(
         bytes,
         FrameKind::RpcResponse,
         MAX_PLATFORM_WIRE_FRAME_BYTES,
         MAX_PLATFORM_ITEM_BYTES,
-        |r| r.read_rpc_resp(),
+        |r| r.read_rpc_resp(version),
     )
 }
 

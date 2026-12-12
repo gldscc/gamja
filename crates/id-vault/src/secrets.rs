@@ -15,6 +15,9 @@ use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
 use zeroize::Zeroizing;
 
+mod create;
+mod peer;
+
 pub(crate) const SK_META: &str = "META";
 pub(crate) const SK_VER_PREFIX: &str = "VER#";
 const DEFAULT_BRANCH: &str = "main";
@@ -107,58 +110,6 @@ impl SecretsManager {
         }
     }
 
-    pub(crate) fn create_secret(
-        &self,
-        body: &Value,
-        caller: &VerifiedCaller,
-        branch: &str,
-    ) -> Result<Value> {
-        let name = req_str(body, "Name")?;
-        validate_secret_name(name)?;
-        let tenant = caller.principal.namespace();
-        let arn = self.secret_arn(&caller.account_id, name);
-        let tags = parse_tags_array(body.get("Tags"))?;
-        self.authz
-            .authorize_caller(caller, sm_act::CREATE_SECRET, &arn, &tags)?;
-        if self.load_meta(tenant, branch, name)?.is_some() {
-            return Err(Error::Conflict(
-                format!("secret '{name}' already exists").into(),
-            ));
-        }
-        let now = now_ms();
-        let mut meta = SecretMeta {
-            tenant: tenant.to_owned(),
-            branch: branch.to_owned(),
-            name: name.to_owned(),
-            arn: arn.clone(),
-            description: body
-                .get("Description")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            kms_key_id: body
-                .get("KmsKeyId")
-                .and_then(Value::as_str)
-                .map(str::to_owned),
-            tags,
-            created_at_ms: now,
-            last_changed_ms: now,
-            deleted_at_ms: None,
-            scheduled_deletion_ms: None,
-            next_ver_num: 1,
-            version_stages: BTreeMap::new(),
-        };
-        let ver_id = self.maybe_write_initial_value(&mut meta, body, now)?;
-        self.save_meta(&meta)?;
-        self.audit.record(AuditInput {
-            tenant,
-            actor: caller.principal.arn(),
-            action: sm_act::CREATE_SECRET,
-            target: &arn,
-            outcome: "ok",
-        })?;
-        Ok(json!({ "ARN": arn, "Name": name, "VersionId": ver_id }))
-    }
-
     pub(crate) fn put_secret_value(
         &self,
         body: &Value,
@@ -209,12 +160,7 @@ impl SecretsManager {
         self.authz
             .authorize_caller(caller, sm_act::GET_SECRET_VALUE, &meta.arn, &meta.tags)?;
         let ver = self.select_version(&meta, body, as_of_ms)?;
-        let dek = self.keys.tenant_dek(&meta.tenant)?;
-        let sealed = STANDARD
-            .decode(&ver.sealed_b64)
-            .map_err(|_| Error::corruption("corrupt secret base64"))?;
-        let aad = secret_aad(&meta.tenant, &meta.name, ver.version_num);
-        let plain = open_aead(&dek, &aad, &sealed)?;
+        let plain = self.open_secret_version(&meta, &ver)?;
         let stages: Vec<String> = meta
             .version_stages
             .iter()
@@ -242,6 +188,19 @@ impl SecretsManager {
             out["SecretString"] = Value::String(s.to_owned());
         }
         Ok(out)
+    }
+
+    fn open_secret_version(
+        &self,
+        meta: &SecretMeta,
+        ver: &SecretVersionRecord,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let dek = self.keys.tenant_dek(&meta.tenant)?;
+        let sealed = STANDARD
+            .decode(&ver.sealed_b64)
+            .map_err(|_| Error::corruption("corrupt secret base64"))?;
+        let aad = secret_aad(&meta.tenant, &meta.name, ver.version_num);
+        open_aead(&dek, &aad, &sealed)
     }
 
     fn update_secret(&self, body: &Value, caller: &VerifiedCaller, branch: &str) -> Result<Value> {
@@ -373,6 +332,22 @@ impl SecretsManager {
         requested_id: Option<&str>,
         stages: &[String],
     ) -> Result<String> {
+        let rec = self.prepare_secret_version(meta, plaintext, is_binary, requested_id, stages)?;
+        let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
+        let sk = format!("{SK_VER_PREFIX}{}", rec.version_id);
+        self.store
+            .put_json(self.store.ids.vault_secrets, &pk, &sk, &rec, |_| {})?;
+        Ok(rec.version_id)
+    }
+
+    fn prepare_secret_version(
+        &self,
+        meta: &mut SecretMeta,
+        plaintext: &[u8],
+        is_binary: bool,
+        requested_id: Option<&str>,
+        stages: &[String],
+    ) -> Result<SecretVersionRecord> {
         let ver_num = meta.next_ver_num;
         meta.next_ver_num = meta.next_ver_num.saturating_add(1);
         let ver_id = match requested_id {
@@ -394,10 +369,6 @@ impl SecretsManager {
             sealed_b64: STANDARD.encode(&sealed),
             is_binary,
         };
-        let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        let sk = format!("{SK_VER_PREFIX}{ver_id}");
-        self.store
-            .put_json(self.store.ids.vault_secrets, &pk, &sk, &rec, |_| {})?;
         for st in stages {
             if st == "AWSCURRENT"
                 && let Some(prev) = meta.version_stages.get("AWSCURRENT").cloned()
@@ -408,7 +379,7 @@ impl SecretsManager {
             meta.version_stages.insert(st.clone(), ver_id.clone());
         }
         meta.last_changed_ms = now;
-        Ok(ver_id)
+        Ok(rec)
     }
 
     fn select_version(
@@ -490,14 +461,9 @@ impl SecretsManager {
 
     pub(crate) fn save_meta(&self, meta: &SecretMeta) -> Result<()> {
         let pk = secret_pk(&meta.tenant, &meta.branch, &meta.name);
-        let gsi_pk = format!("SECRET#{}", meta.tenant);
         self.store
             .put_json(self.store.ids.vault_secrets, &pk, SK_META, meta, |item| {
-                item.insert("gsi_tenant_group_pk".to_owned(), AttributeValue::S(gsi_pk));
-                item.insert(
-                    "gsi_tenant_group_sk".to_owned(),
-                    AttributeValue::S(format!("{}#{}", meta.branch, meta.name)),
-                );
+                add_meta_index(meta, item)
             })
     }
 
@@ -507,6 +473,17 @@ impl SecretsManager {
             self.region, account_id
         )
     }
+}
+
+fn add_meta_index(meta: &SecretMeta, item: &mut contracts::table::Item) {
+    item.insert(
+        "gsi_tenant_group_pk".to_owned(),
+        AttributeValue::S(format!("SECRET#{}", meta.tenant)),
+    );
+    item.insert(
+        "gsi_tenant_group_sk".to_owned(),
+        AttributeValue::S(format!("{}#{}", meta.branch, meta.name)),
+    );
 }
 
 pub(crate) fn secret_pk(tenant: &str, branch: &str, name: &str) -> String {

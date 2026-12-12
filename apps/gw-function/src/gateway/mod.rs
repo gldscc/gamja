@@ -1,14 +1,16 @@
 //! Live stateless `gamja-gw-function` runtime (`:8087` HTTP/1.1 + `:9090` probes).
 
+mod async_destination;
 mod async_worker;
 mod handler;
 mod id_vault;
+pub(crate) mod plane;
 mod service;
 pub use async_worker::{AsyncWorkerConfig, AsyncWorkerPool};
 pub(crate) use handler::BODY_PERMIT_BYTES;
 pub use handler::{FunctionGatewayApp, serve_http};
 pub use id_vault::IdVaultRoleAssumer;
-pub use service::build_service;
+pub use service::{GatewayService, GatewayServiceExtras, build_service, build_service_with_events};
 
 use crate::config::FunctionGatewayConfig;
 use contracts::sqs::SqsPort;
@@ -20,13 +22,16 @@ use function::{
 use gateway_kit::sigv4::GatewaySigV4Authorizer;
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    open_readonly_gateway_authority, remaining_drain,
 };
 use model::Result;
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -34,7 +39,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{BootstrapHandle, BootstrapMode, MetricsServerHandle};
+use transport::{AsyncLiveEventPublisher, BootstrapHandle, BootstrapMode, MetricsServerHandle};
 
 const COMPONENT: &str = "gamja-gw-function";
 
@@ -52,6 +57,7 @@ pub struct FunctionGatewayNode {
     cleanup_task: JoinHandle<()>,
     async_workers: Option<AsyncWorkerPool>,
     esm_supervisor: Option<function::esm::EsmSupervisor>,
+    live_events_publisher: Arc<AsyncLiveEventPublisher>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -77,7 +83,7 @@ impl FunctionGatewayNode {
         };
         denied_read_paths.extend(config.config_dir.clone());
         denied_read_paths.extend(config.authz.bootstrap_file.clone());
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds());
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -85,12 +91,13 @@ impl FunctionGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
 
         let tables = pool.platform_tables();
         let metadata =
@@ -101,11 +108,14 @@ impl FunctionGatewayNode {
         let objects = Arc::new(pool.pooled_objects(None, Some("protocol:function"))?);
         let sqs_port: Arc<dyn SqsPort> = Arc::new(pool.sqs_client()?);
         let async_queue: Arc<dyn AsyncInvocationQueue> = Arc::new(
-            SqsAsyncInvocationQueue::ensure(sqs_port)
+            SqsAsyncInvocationQueue::ensure(sqs_port, &config.region)
                 .await
                 .map_err(service::startup_error)?,
         );
-        let service = build_service(
+        let live_events_publisher = pool
+            .live_events_client()?
+            .into_async_publisher(tokio::runtime::Handle::current());
+        let service = build_service_with_events(
             &config,
             metadata,
             objects,
@@ -120,7 +130,11 @@ impl FunctionGatewayNode {
                 denied_read_paths,
             },
             async_queue,
-            tls.clone(),
+            GatewayServiceExtras {
+                cluster_tls: tls.clone(),
+                event_publisher: Arc::clone(&live_events_publisher)
+                    as Arc<dyn contracts::events::TraceEventPublisher>,
+            },
         )?;
         let verifier = GatewaySigV4Authorizer::new(
             config.region.clone(),
@@ -131,7 +145,7 @@ impl FunctionGatewayNode {
         .with_sync_tracker(Arc::clone(&sync_tracker));
         let app = FunctionGatewayApp::new(Arc::clone(&service), verifier, &config)?;
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
         let (stop, stopping) = watch::channel(false);
@@ -147,10 +161,8 @@ impl FunctionGatewayNode {
 
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
+        let extra_metrics = gateway_metrics(Arc::clone(service.metrics()), Arc::clone(app.plane()));
         let async_workers = Some(AsyncWorkerPool::spawn(
             Arc::clone(&service),
             AsyncWorkerConfig::from_gateway(
@@ -164,9 +176,13 @@ impl FunctionGatewayNode {
                 Arc::clone(&service),
                 function::esm::SqsPollerConfig::default(),
             ));
+        let schedule_poller = Arc::new(function::esm::schedule::ScheduleEventSourcePoller::new(
+            Arc::clone(&service),
+            esm_owner_id.clone(),
+        ));
         let esm_supervisor = Some(function::esm::EsmSupervisor::spawn(
             Arc::new(service.metadata().clone()),
-            vec![esm_poller],
+            vec![esm_poller, schedule_poller],
             function::esm::EsmSupervisorConfig::from_gateway(
                 esm_owner_id,
                 config.runtime.max_isolates,
@@ -189,6 +205,8 @@ impl FunctionGatewayNode {
             res
         });
 
+        let (ready, metrics, metrics_addr) = probes.into_handles(Some(extra_metrics));
+        ready.store(true, Ordering::Release);
         Ok(Self {
             app,
             http_addr,
@@ -202,6 +220,7 @@ impl FunctionGatewayNode {
             cleanup_task,
             async_workers,
             esm_supervisor,
+            live_events_publisher,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -232,6 +251,7 @@ impl FunctionGatewayNode {
         let mut cleanup = self.cleanup_task;
         let async_workers = self.async_workers.take();
         let esm_supervisor = self.esm_supervisor.take();
+        let live_events_publisher = self.live_events_publisher;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -258,6 +278,7 @@ impl FunctionGatewayNode {
                     let _ = cleanup.await;
                 }
                 app.drain(remaining_drain(deadline)).await?;
+                live_events_publisher.shutdown();
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
                 }
@@ -266,4 +287,18 @@ impl FunctionGatewayNode {
         )
         .await
     }
+}
+
+/// OpenMetrics output for Function and plane isolation.
+fn gateway_metrics(
+    service_metrics: Arc<function::metrics::FunctionMetrics>,
+    plane: Arc<gateway_kit::PlaneIsolation>,
+) -> gateway_kit::ExtraMetricsProvider {
+    Arc::new(move || {
+        format!(
+            "{}{}",
+            service_metrics.render_prometheus(),
+            plane.render_openmetrics()
+        )
+    })
 }

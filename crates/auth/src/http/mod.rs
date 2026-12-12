@@ -243,7 +243,8 @@ impl Authority {
         if path.starts_with("/scim/v2/") {
             return self.handle_scim_http(&method, &path, request).await;
         }
-        let cookie = request_cookie(&request, "gamja_session").unwrap_or_default();
+        let cookie = request_cookie(&request, contracts::headers::CONSOLE_SESSION_COOKIE)
+            .unwrap_or_default();
         let pending = request_cookie(&request, "gamja_oidc_pending").unwrap_or_default();
         let saml_pending = request_cookie(&request, "gamja_saml_pending").unwrap_or_default();
         let csrf = front_door::single_header(request.headers(), "x-csrf-token")

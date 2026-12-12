@@ -90,6 +90,7 @@ pub mod unified_view;
 pub mod uploads;
 pub mod usage;
 pub mod validation;
+pub mod yaml;
 
 #[cfg(feature = "table")]
 pub use auto_rag::{

@@ -106,6 +106,22 @@ impl EdgeProxy {
     /// Resolve an upstream endpoint asynchronously within `connect_timeout`, enforcing
     /// endpoint syntax and loopback-only plaintext policy without blocking or panicking.
     async fn resolve_upstream_addr(&self, addr: &str) -> PingoraResult<SocketAddr> {
+        let budget = Duration::from_secs(self.limits.connect_timeout_secs);
+        self.resolve_upstream_addr_with(addr, budget, || tokio::net::lookup_host(addr))
+            .await
+    }
+
+    async fn resolve_upstream_addr_with<F, Fut, I>(
+        &self,
+        addr: &str,
+        budget: Duration,
+        lookup_fn: F,
+    ) -> PingoraResult<SocketAddr>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = std::io::Result<I>>,
+        I: Iterator<Item = SocketAddr>,
+    {
         if let Err(err) = parse_host_port(addr) {
             self.metrics.inc_upstream_errors();
             return Err(PingoraError::explain(
@@ -117,8 +133,7 @@ impl EdgeProxy {
         let resolved = if let Ok(sock) = addr.parse::<SocketAddr>() {
             sock
         } else {
-            let budget = Duration::from_secs(self.limits.connect_timeout_secs);
-            let lookup = tokio::time::timeout(budget, tokio::net::lookup_host(addr)).await;
+            let lookup = tokio::time::timeout(budget, lookup_fn()).await;
             let mut addrs = match lookup {
                 Ok(Ok(iter)) => iter,
                 Ok(Err(err)) => {
@@ -133,7 +148,8 @@ impl EdgeProxy {
                     return Err(PingoraError::explain(
                         ErrorType::ConnectTimedout,
                         format!("upstream DNS resolution timed out for `{addr}`"),
-                    ));
+                    )
+                    .into_up());
                 }
             };
             let Some(first) = addrs.next() else {
@@ -266,23 +282,8 @@ impl ProxyHttp for EdgeProxy {
         }
 
         let req = session.req_header();
-        let host = extract_request_host(req);
-        ctx.original_host = host.map(str::to_string);
-
-        let method = req.method.as_str();
-        let path = req.uri.path();
-        let query = req.uri.query();
-        let authorization = header_str(req, "authorization");
-        let amz_target = header_str(req, "x-amz-target");
-
-        let meta = RequestMeta {
-            host: ctx.original_host.as_deref(),
-            method,
-            path,
-            query,
-            authorization,
-            amz_target,
-        };
+        let meta = request_meta(req);
+        ctx.original_host = meta.host.map(str::to_string);
 
         match route(self.role, &self.router, &meta) {
             RouteTarget::Deny { status, reason } => {
@@ -323,7 +324,7 @@ impl ProxyHttp for EdgeProxy {
                     return Ok(true);
                 }
                 ctx.service = Some(service);
-                ctx.is_sse = is_sse_request(method, path);
+                ctx.is_sse = is_sse_request(meta.method, meta.path);
                 ctx.max_body_bytes = max_body;
                 Ok(false)
             }
@@ -463,17 +464,7 @@ impl ProxyHttp for EdgeProxy {
         e: &PingoraError,
         ctx: &mut Self::CTX,
     ) -> FailToProxy {
-        let code = match e.etype() {
-            ErrorType::HTTPStatus(code) => *code,
-            _ => match e.esource() {
-                ErrorSource::Upstream => 502,
-                ErrorSource::Downstream => match e.etype() {
-                    ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
-                    _ => 400,
-                },
-                ErrorSource::Internal | ErrorSource::Unset => 500,
-            },
-        };
+        let code = status_for_proxy_error(e);
         if code > 0 {
             let _ = write_simple_response(session, code, "", None, ctx.request_id).await;
         }
@@ -492,6 +483,45 @@ impl ProxyHttp for EdgeProxy {
         if e.is_some() {
             self.metrics.inc_upstream_errors();
         }
+    }
+}
+
+fn status_for_proxy_error(e: &PingoraError) -> u16 {
+    match e.etype() {
+        ErrorType::HTTPStatus(code) => *code,
+        _ => match e.esource() {
+            ErrorSource::Upstream => 502,
+            ErrorSource::Downstream => match e.etype() {
+                ErrorType::WriteError | ErrorType::ReadError | ErrorType::ConnectionClosed => 0,
+                _ => 400,
+            },
+            ErrorSource::Internal | ErrorSource::Unset => 500,
+        },
+    }
+}
+
+pub(crate) fn request_meta(req: &RequestHeader) -> RequestMeta<'_> {
+    let console_session_present = req
+        .headers
+        .get_all(http::header::COOKIE)
+        .iter()
+        .flat_map(|header| header.as_bytes().split(|&byte| byte == b';'))
+        .any(|pair| {
+            pair.iter()
+                .position(|&byte| byte == b'=')
+                .is_some_and(|end| {
+                    pair[..end].trim_ascii() == headers::CONSOLE_SESSION_COOKIE.as_bytes()
+                })
+        });
+
+    RequestMeta {
+        host: extract_request_host(req),
+        method: req.method.as_str(),
+        path: req.uri.path(),
+        query: req.uri.query(),
+        authorization: header_str(req, "authorization"),
+        amz_target: header_str(req, headers::amz::TARGET),
+        console_session_present,
     }
 }
 
@@ -569,5 +599,71 @@ mod tests {
         assert_eq!(sanitize_client_request_id(Some(b"bad\r\nid")), None);
         assert_eq!(sanitize_client_request_id(Some(b"bad\x7fid")), None);
         assert_eq!(sanitize_client_request_id(Some("bad-é".as_bytes())), None);
+    }
+
+    #[tokio::test]
+    async fn resolve_upstream_addr_maps_dns_timeout_and_errors_to_502() {
+        let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
+        cfg.upstream_tls = false;
+        let metrics = EdgeMetrics::new(true, 0);
+        let proxy = EdgeProxy::new(&cfg, None, Arc::clone(&metrics));
+
+        let timeout_err = match proxy
+            .resolve_upstream_addr_with("nonexistent.invalid:5000", Duration::ZERO, || {
+                std::future::pending::<std::io::Result<std::iter::Empty<SocketAddr>>>()
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected DNS timeout error, resolved to {addr}"),
+        };
+        assert_eq!(timeout_err.etype(), &ErrorType::ConnectTimedout);
+        assert_eq!(timeout_err.esource(), &ErrorSource::Upstream);
+        assert_eq!(status_for_proxy_error(&timeout_err), 502);
+
+        let dns_err = match proxy
+            .resolve_upstream_addr_with("nonexistent.invalid:5000", Duration::from_secs(1), || {
+                std::future::ready(Err::<std::iter::Empty<SocketAddr>, _>(
+                    std::io::Error::other("nxdomain"),
+                ))
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected DNS failure, resolved to {addr}"),
+        };
+        assert_eq!(status_for_proxy_error(&dns_err), 502);
+
+        let empty_err = match proxy
+            .resolve_upstream_addr_with("nonexistent.invalid:5000", Duration::from_secs(1), || {
+                std::future::ready(Ok(std::iter::empty::<SocketAddr>()))
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected empty DNS error, resolved to {addr}"),
+        };
+        assert_eq!(status_for_proxy_error(&empty_err), 502);
+
+        let non_loopback_err = match proxy
+            .resolve_upstream_addr_with("remote.invalid:5000", Duration::from_secs(1), || {
+                let remote: SocketAddr = ([203, 0, 113, 10], 5000).into();
+                std::future::ready(Ok(std::iter::once(remote)))
+            })
+            .await
+        {
+            Err(err) => err,
+            Ok(addr) => panic!("expected non-loopback plaintext error, resolved to {addr}"),
+        };
+        assert_eq!(status_for_proxy_error(&non_loopback_err), 502);
+
+        let internal_err = PingoraError::explain(ErrorType::InternalError, "internal");
+        assert_eq!(status_for_proxy_error(&internal_err), 500);
+        assert_eq!(
+            metrics
+                .upstream_errors_total
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4
+        );
     }
 }

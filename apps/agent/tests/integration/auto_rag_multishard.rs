@@ -6,7 +6,7 @@
 
 use contracts::{
     auto_rag::{
-        CreateAutoRagPolicyReq,
+        CreateAutoRagPolicyReq, DLQ_PAGE_SIZE,
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     events::{CloudEvent, EventSeverity},
@@ -45,15 +45,15 @@ impl AutoRagObjectReader for InMemoryObjectReader {
         key: &str,
         _dataset_hint: Option<DatasetId>,
         max_bytes: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         let guard = self.objects.read();
         let data = guard
             .get(&(bucket.to_owned(), key.to_owned()))
             .ok_or(Error::NotFound)?;
         if data.len() as u64 > max_bytes {
-            return Err(Error::InvalidArgument("object exceeds max_bytes".into()));
+            return Ok(None);
         }
-        Ok(data.clone())
+        Ok(Some(data.clone()))
     }
 }
 
@@ -183,10 +183,12 @@ fn wave16b_autorag_pre_create_table_multishard_zero_dups_short_circuit_and_resta
         };
         assert_eq!(drained, 1);
 
-        let dlq = match rag_rpc.handle(AutoRagRpcReq::ListDlq {
-            policy_id: Some("pol-precreate".into()),
+        let dlq = match rag_rpc.handle(AutoRagRpcReq::ListPolicyDlq {
+            policy_id: "pol-precreate".into(),
+            limit: None,
+            after: None,
         })? {
-            AutoRagRpcResp::Dlq(entries) => entries,
+            AutoRagRpcResp::PolicyDlq(reply) => reply.page.entries,
             other => panic!("unexpected dlq resp: {other:?}"),
         };
         assert!(
@@ -548,9 +550,12 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
         );
         assert_retryable_unavailable(
             rag_rpc
-                .handle(AutoRagRpcReq::ListDlq { policy_id: None })
+                .handle(AutoRagRpcReq::ListAllDlq {
+                    limit: None,
+                    after: None,
+                })
                 .unwrap_err(),
-            "ListDlq",
+            "ListAllDlq",
         );
         assert_retryable_unavailable(
             rag_rpc.handle(AutoRagRpcReq::QueueStats).unwrap_err(),
@@ -627,7 +632,10 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
                 "sibling shard must contain 0 Auto-RAG policies while primary is fenced"
             );
             assert!(
-                rt.auto_rag().list_dlq(None)?.is_empty(),
+                rt.auto_rag()
+                    .list_dlq(None, DLQ_PAGE_SIZE, None)?
+                    .entries
+                    .is_empty(),
                 "sibling shard must contain 0 Auto-RAG DLQ entries while primary is fenced"
             );
             let sib_qs = rt.auto_rag().queue_stats();
@@ -749,7 +757,10 @@ fn autorag_metadata_authority_pinned_to_primary_shard_fails_closed_on_fence_and_
                     "sibling shard must have 0 Auto-RAG policies after recovery"
                 );
                 assert!(
-                    rt.auto_rag().list_dlq(None)?.is_empty(),
+                    rt.auto_rag()
+                        .list_dlq(None, DLQ_PAGE_SIZE, None)?
+                        .entries
+                        .is_empty(),
                     "sibling shard must have 0 Auto-RAG DLQ entries after recovery"
                 );
                 let sib_qs = rt.auto_rag().queue_stats();

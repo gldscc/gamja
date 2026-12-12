@@ -12,8 +12,8 @@ use contracts::{
     controller::ReplicaGroupRecord,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     table::{
-        AckCdcReq, AttributeType, CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp,
-        Item, PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PollCdcReq,
+        AttributeType, CompactVectorsReq, CompactVectorsResp, GetItemReq, GetItemResp, Item,
+        PartitionDirectoryPort, PartitionDirectorySnapshot, PartitionRange, PollCdcReq,
         PollCdcResp, PutItemReq, PutItemResp, StreamConsumerPort, TableId, TableName, TableSchema,
         VectorQueryReq, VectorQueryResp, VectorSearchPort,
     },
@@ -122,9 +122,6 @@ impl StreamConsumerPort for SplitAgent {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
     }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
-    }
 }
 impl PartitionDirectoryPort for SplitAgent {
     fn get_table_schema(&self, id: TableId) -> Result<TableSchema> {
@@ -202,16 +199,15 @@ async fn live_backend_lru_bounded_eviction_steady_state_hits_and_split_retry() -
     let fetches = Arc::new(AtomicUsize::new(0));
     let (fc, ep) = (fetches.clone(), epoch.clone());
     let backend = Arc::new(
-        LiveTableBackend::with_cache_capacity(pool, None, 2).with_directory_fetcher(Arc::new(
-            move |tid| {
+        LiveTableBackend::with_cache_capacity(pool, None, 2, "us-east-1".into())
+            .with_directory_fetcher(Arc::new(move |tid| {
                 fc.fetch_add(1, Ordering::Relaxed);
                 Ok(if ep.load(Ordering::Acquire) >= 2 && tid == TableId(1) {
                     split_dir(TableId(1), 2, &["m"])
                 } else {
                     split_dir(tid, 1, &[])
                 })
-            },
-        )),
+            })),
     );
     assert_eq!(backend.cache_capacity(), 2);
 

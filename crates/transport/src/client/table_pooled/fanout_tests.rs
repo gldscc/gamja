@@ -6,7 +6,7 @@ use contracts::{
     controller::ReplicaGroupRecord,
     replication::{AuthorityTerm, ReplicaGroupId, ReplicaId},
     table::{
-        AbortTransactReq, AckCdcReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
+        AbortTransactReq, AttributeType, AttributeValue, BatchGetReq, BatchGetResp,
         BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq, BatchWriteResp,
         BatchWriteTableOps, CommitTransactReq, CompactVectorsReq, CompactVectorsResp,
         DeleteItemReq, DeleteItemResp, FusionStrategy, GetItemReq, GetItemResp, HybridQueryReq,
@@ -253,9 +253,6 @@ impl StreamConsumerPort for FanoutAgent {
     fn poll_cdc(&self, _: &PollCdcReq) -> Result<PollCdcResp> {
         Err(Error::NotFound)
     }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
-    }
 }
 
 impl PartitionDirectoryPort for FanoutAgent {
@@ -284,6 +281,8 @@ impl PartitionDirectoryPort for FanoutAgent {
             },
             created_at_ms: 1_700_000_000_000,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         })
     }
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {

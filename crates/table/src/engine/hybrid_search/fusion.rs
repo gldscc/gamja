@@ -4,7 +4,7 @@
 use crate::{
     engine::{
         TableEngine,
-        codec::decode_row_from_snapshot,
+        codec::{decode_row_from_snapshot, row_is_expired},
         hybrid::cache::{CachedPayloadIndex, resolve_doc_key_from_snap},
     },
     keys,
@@ -279,19 +279,23 @@ fn materialize_dense_only_items(
     raw_dense: Vec<(f32, TableKey)>,
 ) -> Result<Vec<HybridScoredItem>> {
     let mut out = Vec::with_capacity(req.top_k.min(raw_dense.len()));
-    for (idx, (dist, key)) in raw_dense.into_iter().take(req.top_k).enumerate() {
+    for (dist, key) in raw_dense {
         let HydratedRow::Present(item) =
             hydrate_row_if_requested(engine, snap, req.table_id, &key, req.include_item)?
         else {
             continue;
         };
+        let rank = (out.len() as u32).saturating_add(1);
         out.push(HybridScoredItem {
             key,
             item,
             score: dist,
-            dense_rank: Some((idx as u32).saturating_add(1)),
+            dense_rank: Some(rank),
             sparse_rank: None,
         });
+        if out.len() == req.top_k {
+            break;
+        }
     }
     Ok(out)
 }
@@ -300,15 +304,11 @@ pub(crate) fn materialize_multivec_items(
     engine: &TableEngine,
     snap: &Snapshot,
     table_id: TableId,
-    ranked: &[(u64, f32)],
+    ranked: Vec<(TableKey, f32)>,
     include_item: bool,
-    p_cache: Option<&CachedPayloadIndex>,
 ) -> Result<Vec<VectorSearchHit>> {
     let mut items = Vec::with_capacity(ranked.len());
-    for &(doc_id_u64, score) in ranked {
-        let Some(key) = resolve_key(snap, table_id, doc_id_u64 as u32, p_cache)? else {
-            continue;
-        };
+    for (key, score) in ranked {
         let HydratedRow::Present(item) =
             hydrate_row_if_requested(engine, snap, table_id, &key, include_item)?
         else {
@@ -342,15 +342,19 @@ fn hydrate_row_if_requested(
     key: &TableKey,
     include_item: bool,
 ) -> Result<HydratedRow> {
-    if !include_item {
-        return Ok(HydratedRow::Present(None));
-    }
     let r_key = keys::row_key(table_id, key)?;
-    engine.cold_runtime.perf().record_item_hydration_read();
-    match snap.get_with(&r_key, |raw| {
-        decode_row_from_snapshot(snap, engine.slab_port().as_ref(), raw)
-    })? {
-        Some(item) => Ok(HydratedRow::Present(Some(item))),
-        None => Ok(HydratedRow::Missing),
+    if include_item {
+        engine.cold_runtime.perf().record_item_hydration_read();
     }
+    Ok(snap
+        .get_with(&r_key, |raw| {
+            if row_is_expired(raw) {
+                return Ok(HydratedRow::Missing);
+            }
+            let item = include_item
+                .then(|| decode_row_from_snapshot(snap, engine.slab_port().as_ref(), raw))
+                .transpose()?;
+            Ok(HydratedRow::Present(item))
+        })?
+        .unwrap_or(HydratedRow::Missing))
 }

@@ -12,7 +12,7 @@ use crate::{
 };
 use contracts::{
     agent::{AgentAdmin, MaintenanceKind, NodeState, OnlineGcRequest},
-    events::EventSeverity,
+    events::{EVENTS_RING_DROPPED_TOTAL_METRIC, EventSeverity, LiveEventRing},
 };
 use gateway_kit::{SupervisedWorker, TaskSupervisor};
 use model::{
@@ -21,9 +21,60 @@ use model::{
 };
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use transport::{
-    MetricsServerHandle, MetricsSnapshot, MultiplexServices, PreboundListener, RpcMetrics,
-    ServerConfig, start_metrics_server, start_multiplex_tls,
+    MetricsServerHandle, MetricsSnapshot, MetricsSource, MultiplexServices, PreboundListener,
+    RpcMetrics, ServerConfig, start_metrics_server, start_multiplex_tls,
 };
+
+struct AgentMetricsSource {
+    admin: Arc<super::super::AgentAdminService>,
+    router: Arc<pool::MicroStoreRouter>,
+    rpc: Arc<RpcMetrics>,
+    table: Arc<super::super::microstore_routing::MicroStoreTableRouter>,
+    live_events_ring: Arc<LiveEventRing>,
+}
+
+impl MetricsSource for AgentMetricsSource {
+    fn snapshot(&self) -> MetricsSnapshot {
+        let telemetry = self.admin.telemetry().ok();
+        let fenced = self.router.all_shards_fenced()
+            || telemetry
+                .as_ref()
+                .and_then(|t| t.status.replication.as_ref())
+                .is_some_and(|r| r.fenced);
+        let node_state = telemetry.as_ref().map_or_else(
+            || {
+                if fenced {
+                    NodeState::Fenced
+                } else if self.router.any_shard_fenced() {
+                    NodeState::Degraded
+                } else {
+                    self.admin.current_node_state()
+                }
+            },
+            |t| t.status.node_state,
+        );
+        let table = Some(self.table.telemetry_snapshot(self.rpc.table_snapshot()));
+        MetricsSnapshot {
+            ready: !fenced && node_state != NodeState::Maintenance,
+            fenced,
+            node_state,
+            telemetry,
+            rpc: Some(self.rpc.snapshot()),
+            table,
+        }
+    }
+
+    fn extra_openmetrics(&self) -> Option<String> {
+        let dropped = self.live_events_ring.dropped_total();
+        let mut metrics = format!(
+            "# HELP {EVENTS_RING_DROPPED_TOTAL_METRIC} Total live trace CloudEvents dropped due to ring overflow.\n\
+             # TYPE {EVENTS_RING_DROPPED_TOTAL_METRIC} counter\n\
+             {EVENTS_RING_DROPPED_TOTAL_METRIC} {dropped}\n"
+        );
+        metrics.push_str(&pool::approval::Runtime::table_kv_projection_openmetrics());
+        Some(metrics)
+    }
+}
 
 const ONLINE_GC_WORKER_STATE_BYTES: usize = 4096;
 
@@ -107,43 +158,14 @@ pub(super) fn start_rpc_and_metrics(
     *storage.server_slot.lock() = Some(server);
 
     let metrics = if let Some(metrics_bind) = config.network.metrics_bind {
-        let admin_for_metrics = repl_shield.admin.clone();
-        let router_for_metrics = Arc::clone(&storage.microstore_router);
-        let rpc_for_metrics = rpc_metrics.clone();
-        let table_for_metrics = data.table_router.clone();
-        let handle = start_metrics_server(
-            metrics_bind,
-            Arc::new(move || {
-                let telemetry = admin_for_metrics.telemetry().ok();
-                let fenced = router_for_metrics.all_shards_fenced()
-                    || telemetry
-                        .as_ref()
-                        .and_then(|t| t.status.replication.as_ref())
-                        .is_some_and(|r| r.fenced);
-                let node_state = telemetry.as_ref().map_or_else(
-                    || {
-                        if fenced {
-                            NodeState::Fenced
-                        } else if router_for_metrics.any_shard_fenced() {
-                            NodeState::Degraded
-                        } else {
-                            admin_for_metrics.current_node_state()
-                        }
-                    },
-                    |t| t.status.node_state,
-                );
-                let table =
-                    Some(table_for_metrics.telemetry_snapshot(rpc_for_metrics.table_snapshot()));
-                MetricsSnapshot {
-                    ready: !fenced && node_state != NodeState::Maintenance,
-                    fenced,
-                    node_state,
-                    telemetry,
-                    rpc: Some(rpc_for_metrics.snapshot()),
-                    table,
-                }
-            }),
-        )?;
+        let source = Arc::new(AgentMetricsSource {
+            admin: repl_shield.admin.clone(),
+            router: Arc::clone(&storage.microstore_router),
+            rpc: rpc_metrics.clone(),
+            table: data.table_router.clone(),
+            live_events_ring: Arc::clone(&data.live_events_ring),
+        });
+        let handle = start_metrics_server(metrics_bind, source)?;
         let bound = handle.address();
         repl_shield.admin.set_metrics_addr(Some(bound.to_string()));
         Some(handle)
@@ -282,6 +304,7 @@ pub(super) fn spawn_background_workers(
             admin: &repl_shield.admin,
             tree_state: &storage.tree_state,
             slab_plane: &storage.slab_plane,
+            table_router: &data.table_router,
             replication: &repl_shield.replication,
             quota: &data.quota,
             shield: &repl_shield.shield,

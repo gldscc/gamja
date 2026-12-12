@@ -58,6 +58,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("erasure", Layer::L1Contracts),
     ("vector", Layer::L1Contracts),
     ("streaming", Layer::L1Contracts),
+    ("stack", Layer::L1Contracts),
     // L2: Single-node storage core & wire transport (cross-isolated via domain rules)
     ("volume", Layer::L2CoreAndTransport),
     ("kv", Layer::L2CoreAndTransport),
@@ -94,6 +95,7 @@ const WORKSPACE_LAYERS: &[(&str, Layer)] = &[
     ("gamja-console", Layer::L6Binaries),
     ("gamja-controller", Layer::L6Binaries),
     ("gamja-csi", Layer::L6Binaries),
+    ("gamja-operator", Layer::L6Binaries),
     ("gamja-gw-nfs", Layer::L6Binaries),
     ("gamja-gw-registry", Layer::L6Binaries),
     ("gamja-gw-s3", Layer::L6Binaries),

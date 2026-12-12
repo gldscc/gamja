@@ -9,7 +9,10 @@ pub mod cdc_gate;
 pub mod codec;
 mod cold_runtime;
 mod ddl;
+mod ddl_generation;
 pub mod gc_roots;
+#[cfg(test)]
+mod history_backfill_tests;
 pub mod hybrid;
 pub mod hybrid_search;
 mod metrics;
@@ -25,7 +28,9 @@ pub mod split;
 mod split_codec;
 pub(crate) mod split_reconcile;
 pub mod store_io;
+pub(crate) mod stream_gen;
 pub mod tx_2pc;
+mod vector_migration;
 pub mod vector_search;
 pub mod vector_tiering;
 pub mod write_tx;
@@ -39,9 +44,9 @@ use crate::{
 };
 use contracts::slab::SlabPort;
 use contracts::table::{
-    AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
-    BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
-    DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
+    AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+    CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq, DeleteItemResp,
+    GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq,
     MultiVectorQueryResp, PartitionId, PollCdcReq, PollCdcResp, PrepareTransactReq,
     PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp, ScanReq, ScanResp,
     StreamConsumerPort, TableId, TableMetricsSnapshot, TablePort, TableScanPort, TransactWriteReq,
@@ -76,8 +81,11 @@ pub struct TableEngine {
     pub(crate) write_timeout: Duration,
     pub(crate) now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     pub(crate) tx_lock_ttl_ms: u64,
+    pub(crate) cdc_retention_ms: u64,
+    pub(crate) cdc_reclaim_cursors: Arc<model::cache::ShardedCache<TableId, (u64, u64, u64)>>,
     pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
+    history_backfill_error: Arc<Mutex<Option<Arc<model::Error>>>>,
     ensure_lock: Arc<Mutex<()>>,
     schema_catalog: SchemaCatalog,
     vector_registry: VectorIndexRegistry,
@@ -128,20 +136,23 @@ impl TableEngine {
     ) -> Self {
         let schema_catalog = SchemaCatalog::new();
         let vector_registry = VectorIndexRegistry::new();
-        let cold_runtime = ColdTierRuntime::new(slab_port);
+        let cold_runtime = ColdTierRuntime::new(&store, slab_port);
         let vector_maint_lock = Arc::clone(vector_registry.maint_lock_arc());
         let vector_perf = Arc::clone(cold_runtime.perf());
         #[cfg(test)]
         let spfresh_indexes = Arc::clone(vector_registry.spfresh_indexes());
-        Self {
+        let engine = Self {
             store,
             bridge,
             default_partition_id: PartitionId(1),
             write_timeout: Duration::from_secs(10),
             now_ms: Arc::new(model::time::now_ms),
             tx_lock_ttl_ms: tx_2pc::DEFAULT_2PC_LOCK_TTL_MS,
+            cdc_retention_ms: cdc_gate::CDC_STREAM_RETENTION_MS,
+            cdc_reclaim_cursors: Arc::new(model::cache::ShardedCache::new(4096)),
             write_coordinator: Arc::new(write_tx::combiner::TableWriteCoordinator::new()),
             ops: Arc::new(CowMap::new()),
+            history_backfill_error: Arc::default(),
             ensure_lock: Arc::new(Mutex::new(())),
             schema_catalog,
             vector_registry,
@@ -151,7 +162,11 @@ impl TableEngine {
             schema_fences: Arc::from([]),
             #[cfg(test)]
             spfresh_indexes,
+        };
+        if let Err(error) = engine.backfill_branch_history_index_if_needed() {
+            *engine.history_backfill_error.lock() = Some(Arc::new(error));
         }
+        engine
     }
 
     /// Returns a cloned handle that enforces the given `(TableId, incarnation_fingerprint)`
@@ -190,6 +205,12 @@ impl TableEngine {
     /// Overrides the clock source (in epoch milliseconds) for deterministic tests.
     pub fn with_clock(mut self, now_ms: Arc<dyn Fn() -> u64 + Send + Sync>) -> Self {
         self.now_ms = now_ms;
+        self
+    }
+
+    /// Configures the CDC retention window, preserving a nonzero time horizon.
+    pub fn with_cdc_retention_ms(mut self, retention_ms: u64) -> Self {
+        self.cdc_retention_ms = retention_ms.max(1);
         self
     }
 
@@ -247,6 +268,32 @@ impl TableEngine {
         vidx_id: u32,
     ) -> Arc<vector_search::VecDeltaTracker> {
         self.vector_registry.vec_delta_tracker(table_id, vidx_id)
+    }
+
+    pub(crate) fn cdc_reclaim_cursor(
+        &self,
+        table_id: TableId,
+        incarnation_fp: u64,
+    ) -> Option<(u64, u64)> {
+        self.cdc_reclaim_cursors
+            .get(&table_id)
+            .filter(|(fp, _, _)| *fp == incarnation_fp)
+            .map(|(_, after, upper)| (after, upper))
+    }
+
+    pub(crate) fn set_cdc_reclaim_cursor(
+        &self,
+        table_id: TableId,
+        incarnation_fp: u64,
+        after: u64,
+        upper: u64,
+    ) {
+        self.cdc_reclaim_cursors
+            .insert(table_id, (incarnation_fp, after, upper));
+    }
+
+    pub(crate) fn clear_cdc_reclaim_cursor(&self, table_id: TableId) {
+        self.cdc_reclaim_cursors.remove(&table_id);
     }
 
     pub(crate) fn invalidate_spfresh_index(&self, table_id: TableId, vidx_id: u32) {
@@ -348,10 +395,6 @@ impl VectorSearchPort for TableEngine {
 impl StreamConsumerPort for TableEngine {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         GsiApplier::new(self).poll_cdc(req)
-    }
-
-    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
-        GsiApplier::new(self).ack_cdc(req)
     }
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {

@@ -1,6 +1,7 @@
 //! Live stateless `gamja-gw-sqs` runtime (`:8085` HTTP/1.1 + `:9090` probes).
 
 pub(crate) mod authz;
+pub(crate) mod plane;
 mod response;
 pub mod router;
 
@@ -11,14 +12,17 @@ use crate::{
 };
 use contracts::sqs::SqsPort;
 use gateway_kit::{
-    GatewayDrainSpec, bootstrap_gateway_mtls_async, drain_async_gateway,
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    GatewayDrainSpec, PlaneIsolation, bootstrap_gateway_mtls_async, drain_async_gateway,
+    open_readonly_gateway_authority, remaining_drain,
 };
 use model::Result;
 use std::{
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -40,6 +44,7 @@ pub struct SqsGatewayNode {
     exited: Option<oneshot::Receiver<()>>,
     task: Option<JoinHandle<Result<()>>>,
     sync_task: Option<JoinHandle<()>>,
+    plane: Arc<PlaneIsolation>,
     authority: Option<Arc<auth::Authority>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
@@ -51,7 +56,7 @@ impl SqsGatewayNode {
         config.validate()?;
 
         let boot_cfg = config.build_bootstrap_config()?;
-        let wait_timeout = Duration::from_secs(config.agent_wait_seconds);
+        let wait_timeout = Duration::from_secs(config.base.agent_wait_seconds);
         let (bootstrap_handle, tls) = bootstrap_gateway_mtls_async(boot_cfg, wait_timeout).await?;
 
         let pool = bootstrap_handle.agent_pool().clone();
@@ -59,12 +64,13 @@ impl SqsGatewayNode {
         let mut auth_cfg = config.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
 
         let backend: Arc<dyn SqsPort> = Arc::new(pool.sqs_client()?);
         let verifier = Arc::new(
@@ -76,11 +82,16 @@ impl SqsGatewayNode {
             .with_sync_tracker(Arc::clone(&sync_tracker)),
         );
 
+        let plane = PlaneIsolation::new(
+            config
+                .base
+                .effective_plane_isolation(config.max_active_requests),
+        )?;
         let app = SqsGatewayApp::new(
             backend,
             verifier,
+            Arc::clone(&plane),
             SqsGatewayLimits {
-                max_active_requests: config.max_active_requests,
                 max_body_bytes: config.max_body_bytes,
                 max_inflight_body_bytes: config.max_inflight_body_bytes,
                 max_inflight_response_bytes: config.max_inflight_response_bytes,
@@ -89,7 +100,7 @@ impl SqsGatewayNode {
             },
         );
 
-        let listener = TcpListener::bind(config.bind).await?;
+        let listener = TcpListener::bind(config.base.bind).await?;
         let http_addr = listener.local_addr()?;
 
         let (stop, stopping) = watch::channel(false);
@@ -105,7 +116,7 @@ impl SqsGatewayNode {
 
         let max_conns = config.max_connections;
         let req_timeout = Duration::from_secs(config.request_timeout_seconds);
-        let drain = Duration::from_secs(config.drain_timeout_seconds);
+        let drain = Duration::from_secs(config.base.drain_timeout_seconds);
         let task = tokio::spawn(async move {
             let res =
                 router::serve_http(listener, tls, app, max_conns, req_timeout, drain, stopping)
@@ -114,9 +125,10 @@ impl SqsGatewayNode {
             res
         });
 
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, Arc::clone(&ready), pool)?;
+        let metrics_plane = Arc::clone(&plane);
+        let (ready, metrics, metrics_addr) =
+            probes.into_handles(Some(Arc::new(move || metrics_plane.render_openmetrics())));
+        ready.store(true, Ordering::Release);
 
         Ok(Self {
             http_addr,
@@ -127,6 +139,7 @@ impl SqsGatewayNode {
             exited: Some(exited),
             task: Some(task),
             sync_task,
+            plane,
             authority: Some(authority),
             metrics,
             bootstrap: Some(bootstrap_handle),
@@ -150,9 +163,10 @@ impl SqsGatewayNode {
         )
     }
 
-    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, quiesce Authority, stop probes.
+    /// Graceful SIGTERM shutdown: fail `/readyz`, stop listener, drain planes, quiesce Authority, stop probes.
     pub async fn shutdown(mut self) -> Result<()> {
         let auth = self.authority.take();
+        let plane = Arc::clone(&self.plane);
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -165,6 +179,7 @@ impl SqsGatewayNode {
                 bootstrap: self.bootstrap.take(),
             },
             |deadline| async move {
+                let _ = tokio::time::timeout(remaining_drain(deadline), plane.drain()).await;
                 if let Some(auth) = auth {
                     auth.quiesce(remaining_drain(deadline)).await?;
                 }

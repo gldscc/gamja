@@ -7,8 +7,8 @@ use std::{
 
 use crate::{
     BatchQuery, CascadeStats, DistanceMetric, DistanceMetricExt, Error, FastScanBlock32,
-    FwhtRotator, MicroBatchConfig, MicroBatchFusion, Quantizer, QuantizerKind, QueryLut4,
-    RaBitQ4Quantizer, RawEncoding, SearchHit, SearchParams, SearchScratch,
+    FwhtRotator, MicroBatchConfig, MicroBatchFusion, MicroBatchStats, Quantizer, QuantizerKind,
+    QueryLut4, RaBitQ4Quantizer, RawEncoding, SearchHit, SearchParams, SearchScratch,
     quantizer::read_f32_le,
     rabitq4::{RaBitQ4DistanceInput, exact_4bit_dot_and_norm_sq, rabitq4_distance_and_lower},
     simd,
@@ -892,9 +892,8 @@ fn spfresh_rerank_exact_capacity_growth_and_chunked_filtered_co_batch() {
     //    peer query and verify both succeed without error forwarding.
     let fusion = Arc::new(
         MicroBatchFusion::new(MicroBatchConfig {
-            min_batch_size: 2,
-            max_batch_size: 4,
-            batch_window_us: 20_000,
+            max_batch_size: 2,
+            batch_window_us: 350,
         })
         .unwrap(),
     );
@@ -977,6 +976,15 @@ fn spfresh_rerank_exact_capacity_growth_and_chunked_filtered_co_batch() {
         assert_eq!(
             p_hits.iter().map(|h| h.id).collect::<Vec<_>>(),
             vec![0, 1, 2, 3]
+        );
+        assert_eq!(
+            fusion.stats(),
+            MicroBatchStats {
+                total_queries: 3,
+                bypassed_count: 1,
+                fused_batches: 1,
+                fused_queries: 2,
+            }
         );
     });
 }

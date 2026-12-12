@@ -256,26 +256,41 @@ impl QueueRuntime {
         if items.is_empty() {
             return;
         }
-        let restored = {
+        let (restored, restored_claims) = {
             let mut shard = self.cells[cell_idx].lock();
             reservation.release_in_shard(&mut shard, items.len());
             restore_gated_in_shard(&mut shard, items)
         };
         self.inflight_count.fetch_sub(restored, Ordering::Relaxed);
         self.ready_count.fetch_add(restored, Ordering::Relaxed);
+        if restored_claims > 0 {
+            self.finish_move_claims(restored_claims);
+            self.waiters.notify_waiters();
+        }
     }
 }
 
 /// Flip still-inflight gated messages back to ready and re-insert them at their sorted lane
 /// position. The shard lock was released during the predecessor scan, so a concurrent refill
 /// or delay promotion may already have inserted a lower `seq` that must stay ahead of them.
-/// Returns how many messages were restored.
-fn restore_gated_in_shard(shard: &mut CellShard, items: &[(u64, u64, Option<String>)]) -> usize {
+/// Returns `(restored_messages, restored_move_claims)`.
+fn restore_gated_in_shard(
+    shard: &mut CellShard,
+    items: &[(u64, u64, Option<String>)],
+) -> (usize, usize) {
     let mut restored = 0usize;
+    let mut restored_claims = 0usize;
     for (seq, _, group) in items {
         let Some(g) = group else { continue };
         match shard.msgs.get_mut(seq) {
-            Some(idx) if idx.state == MsgState::Inflight => idx.state = MsgState::Ready,
+            Some(idx) if idx.state == MsgState::Inflight => {
+                idx.state = MsgState::Ready;
+                if std::mem::replace(&mut idx.move_claim, super::codec::MoveClaim::None)
+                    != super::codec::MoveClaim::None
+                {
+                    restored_claims += 1;
+                }
+            }
             _ => continue,
         }
         if let Some(lane) = shard.fifo_groups.get_mut(g.as_str()) {
@@ -284,7 +299,7 @@ fn restore_gated_in_shard(shard: &mut CellShard, items: &[(u64, u64, Option<Stri
         enqueue_ready_in_shard(shard, true, *seq, Some(g));
         restored += 1;
     }
-    restored
+    (restored, restored_claims)
 }
 
 /// Append a ready message to its lane. FIFO lanes stay sorted by `seq` (= SequenceNumber)
@@ -311,7 +326,7 @@ pub(crate) fn enqueue_ready_in_shard(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cell::MsgIndex;
+    use crate::cell::{MoveClaim, MsgIndex};
 
     fn index(group: &str, state: MsgState) -> MsgIndex {
         MsgIndex {
@@ -320,6 +335,7 @@ mod tests {
             receipt_gen: 0,
             visibility_timer_id: None,
             visible_at_ms: 0,
+            move_claim: MoveClaim::None,
         }
     }
 
@@ -348,7 +364,7 @@ mod tests {
 
         let restored = restore_gated_in_shard(&mut shard, &[item(7, "a"), item(5, "a")]);
 
-        assert_eq!(restored, 2);
+        assert_eq!(restored, (2, 0));
         let lane = &shard.fifo_groups["a"];
         assert_eq!(lane.ready.iter().copied().collect::<Vec<_>>(), [3, 5, 7, 9]);
         assert_eq!(lane.inflight_count, 0);
@@ -375,7 +391,7 @@ mod tests {
         // 4 was already restored by another path; 6 was deleted meanwhile.
         let restored = restore_gated_in_shard(&mut shard, &[item(4, "a"), item(6, "a")]);
 
-        assert_eq!(restored, 0);
+        assert_eq!(restored, (0, 0));
         assert_eq!(
             shard.fifo_groups["a"]
                 .ready
@@ -394,7 +410,7 @@ mod tests {
 
         let restored = restore_gated_in_shard(&mut shard, &[item(8, "b"), item(2, "b")]);
 
-        assert_eq!(restored, 2);
+        assert_eq!(restored, (2, 0));
         assert_eq!(
             shard.fifo_groups["b"]
                 .ready

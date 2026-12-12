@@ -103,6 +103,32 @@ pub fn to_http_error(err: &SqsError, fmt: SqsWireFormat, req_id: &str) -> Respon
     )
 }
 
+/// Build a wire-negotiated `429 Too Many Requests` (`RequestThrottled`) response with
+/// `Retry-After` for both `awsJson1_0` (`x-amzn-query-error: RequestThrottled;Sender`)
+/// and Query XML (`<Code>RequestThrottled</Code>`).
+pub fn throttled_error_response(
+    message: &str,
+    retry_after_secs: u64,
+    fmt: SqsWireFormat,
+    req_id: &str,
+) -> Response<Full<Bytes>> {
+    let mut resp = to_wire_http_error(
+        &WireError {
+            status: StatusCode::TOO_MANY_REQUESTS,
+            aws_code: "RequestThrottled",
+            short_type: "RequestThrottled",
+            fault: "Sender",
+            message,
+        },
+        fmt,
+        req_id,
+    );
+    if let Ok(val) = header::HeaderValue::from_str(&retry_after_secs.max(1).to_string()) {
+        resp.headers_mut().insert(header::RETRY_AFTER, val);
+    }
+    resp
+}
+
 /// Convert a pre-auth [`BodyCollectError`] into a wire-formatted SQS HTTP error response
 /// using canonical HTTP status codes (`408`, `413`, `400`, `429`).
 pub fn body_collect_error_response(

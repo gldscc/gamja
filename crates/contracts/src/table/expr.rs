@@ -30,20 +30,15 @@ pub const MAX_QUERY_LIMIT: usize = 1024;
 /// Maximum parallel scan segments allowed on `ScanReq`.
 pub const MAX_SCAN_SEGMENTS: u32 = 1024;
 
-pub(crate) fn validate_expr_maps(
-    expr: &str,
-    names: &BTreeMap<String, String>,
-    values: &BTreeMap<String, AttributeValue>,
-) -> Result<()> {
-    validate_expr_maps_with_limit(expr, names, values, MAX_ITEM_BYTES)
-}
-
-pub(crate) fn validate_expr_maps_with_limit(
+fn validate_expr_maps_with_limit(
     expr: &str,
     names: &BTreeMap<String, String>,
     values: &BTreeMap<String, AttributeValue>,
     max_attr_bytes: usize,
 ) -> Result<()> {
+    #[cfg(feature = "test-support")]
+    EXPR_VALIDATION_COUNT.with(|count| count.set(count.get() + 1));
+
     if expr.is_empty() || expr.len() > MAX_EXPR_BYTES {
         return Err(Error::InvalidArgument(
             "expression string must be 1..=4096 UTF-8 bytes".into(),
@@ -64,6 +59,20 @@ pub(crate) fn validate_expr_maps_with_limit(
         v.validate_with_limit(max_attr_bytes)?;
     }
     Ok(())
+}
+
+#[cfg(feature = "test-support")]
+std::thread_local! {
+    static EXPR_VALIDATION_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts expression map validation calls made by `f` on the current test thread.
+#[cfg(feature = "test-support")]
+pub fn count_expr_validations<T>(f: impl FnOnce() -> T) -> (T, usize) {
+    let before = EXPR_VALIDATION_COUNT.with(std::cell::Cell::get);
+    let result = f();
+    let after = EXPR_VALIDATION_COUNT.with(std::cell::Cell::get);
+    (result, after - before)
 }
 
 pub(crate) fn validate_attr_names_map(names: &BTreeMap<String, String>) -> Result<()> {
@@ -98,6 +107,16 @@ pub(crate) fn validate_projection_opt(projection: Option<&str>) -> Result<()> {
     Ok(())
 }
 
+/// Borrows an expression whose text length and attribute maps have been validated.
+/// The expression grammar and placeholder references still need to be parsed.
+pub struct ValidatedExpr<'a, E>(&'a E);
+
+impl<'a, E> ValidatedExpr<'a, E> {
+    pub fn into_expr(self) -> &'a E {
+        self.0
+    }
+}
+
 macro_rules! define_expr_struct {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
@@ -110,20 +129,25 @@ macro_rules! define_expr_struct {
 
         impl $name {
             pub fn validate(&self) -> Result<()> {
-                validate_expr_maps(
-                    &self.expression,
-                    &self.expr_attr_names,
-                    &self.expr_attr_values,
-                )
+                self.validate_with_limit(MAX_ITEM_BYTES)
             }
 
             pub fn validate_with_limit(&self, max_attr_bytes: usize) -> Result<()> {
+                self.validated_with_limit(max_attr_bytes).map(drop)
+            }
+
+            /// Validates expression bounds and borrows the checked input for compilation.
+            pub fn validated_with_limit(
+                &self,
+                max_attr_bytes: usize,
+            ) -> Result<ValidatedExpr<'_, Self>> {
                 validate_expr_maps_with_limit(
                     &self.expression,
                     &self.expr_attr_names,
                     &self.expr_attr_values,
                     max_attr_bytes,
-                )
+                )?;
+                Ok(ValidatedExpr(self))
             }
         }
     };
@@ -171,12 +195,20 @@ impl PutItemReq {
     }
 
     pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
+        self.validate_for_compile(max_item_bytes).map(drop)
+    }
+
+    /// Validates the request and returns the checked condition if present.
+    pub fn validate_for_compile(
+        &self,
+        max_item_bytes: usize,
+    ) -> Result<Option<ValidatedExpr<'_, ConditionExpr>>> {
         self.table_id.validate()?;
         validate_item_with_limit(&self.item, max_item_bytes)?;
-        if let Some(cond) = &self.condition {
-            cond.validate_with_limit(max_item_bytes)?;
-        }
-        Ok(())
+        self.condition
+            .as_ref()
+            .map(|cond| cond.validated_with_limit(max_item_bytes))
+            .transpose()
     }
 }
 
@@ -223,14 +255,29 @@ impl UpdateItemReq {
     }
 
     pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
+        self.validate_for_compile(max_item_bytes).map(drop)
+    }
+
+    /// Validates the request and returns its checked update and condition.
+    pub fn validate_for_compile(
+        &self,
+        max_item_bytes: usize,
+    ) -> Result<ValidatedUpdateExpressions<'_>> {
         self.table_id.validate()?;
         self.key.validate()?;
-        self.update.validate_with_limit(max_item_bytes)?;
-        if let Some(cond) = &self.condition {
-            cond.validate_with_limit(max_item_bytes)?;
-        }
-        Ok(())
+        let update = self.update.validated_with_limit(max_item_bytes)?;
+        let condition = self
+            .condition
+            .as_ref()
+            .map(|cond| cond.validated_with_limit(max_item_bytes))
+            .transpose()?;
+        Ok(ValidatedUpdateExpressions { update, condition })
     }
+}
+
+pub struct ValidatedUpdateExpressions<'a> {
+    pub update: ValidatedExpr<'a, UpdateExpr>,
+    pub condition: Option<ValidatedExpr<'a, ConditionExpr>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -248,12 +295,17 @@ pub struct DeleteItemReq {
 
 impl DeleteItemReq {
     pub fn validate(&self) -> Result<()> {
+        self.validate_for_compile().map(drop)
+    }
+
+    /// Validates the request and returns the checked condition if present.
+    pub fn validate_for_compile(&self) -> Result<Option<ValidatedExpr<'_, ConditionExpr>>> {
         self.table_id.validate()?;
         self.key.validate()?;
-        if let Some(cond) = &self.condition {
-            cond.validate()?;
-        }
-        Ok(())
+        self.condition
+            .as_ref()
+            .map(|cond| cond.validated_with_limit(MAX_ITEM_BYTES))
+            .transpose()
     }
 }
 
@@ -472,6 +524,8 @@ mod tests {
             },
             created_at_ms: 1_700_000_000_000,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 

@@ -53,6 +53,9 @@ impl UserRouterState {
                 )?)
             }
             UserExactRoute::Endpoints => Ok(to_val(self.user_ops.endpoints())?),
+            UserExactRoute::EventsStream => {
+                Err(Error::InvalidArgument("events stream requires SSE dispatch".into()).into())
+            }
         }
     }
 }

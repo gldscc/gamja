@@ -29,6 +29,10 @@ pub const MIN_AUTO_MEMORY_BYTES: usize = 20 * 1024 * 1024;
 /// Default automatic soft ceiling (2 GiB) for uncapped bare-metal / VM hosts.
 pub const MAX_AUTO_HOST_MEMORY_BYTES: usize = 2 * 1024 * 1024 * 1024;
 
+/// Byte ceiling for appended pages in replicated CoW projection and the upper
+/// clamp for node-local write budgets. Lowering it changes the approval contract.
+pub const MAX_WRITE_BYTES: usize = 64 * 1024 * 1024;
+
 pub(crate) const VIEW_BYTES: usize = 16 * 1024;
 pub(crate) const BACKEND_WORKING_BYTES: usize = 16 * 1024;
 const DEFAULT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
@@ -76,7 +80,7 @@ impl Limits {
             .min(memory_bytes);
 
         // Scale write batch bytes (~12.5% of budget, clamped to [1 MiB, 64 MiB]; 4 MiB at 32 MiB).
-        let max_write_bytes = align_page(memory_bytes / 8).clamp(1024 * 1024, 64 * 1024 * 1024);
+        let max_write_bytes = align_page(memory_bytes / 8).clamp(1024 * 1024, MAX_WRITE_BYTES);
 
         // Scale transfer ceiling (~3.125% of budget, clamped to [256 KiB, 16 MiB]; 1 MiB at 32 MiB).
         let max_transfer_bytes = align_page(memory_bytes / 32).clamp(256 * 1024, 16 * 1024 * 1024);

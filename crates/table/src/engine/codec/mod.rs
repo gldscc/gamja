@@ -1,6 +1,8 @@
 //! Compact deterministic binary encodings for table rows, LSI entries, and `SlabPort` extents.
 
 mod meta;
+#[cfg(test)]
+mod row_frame_tests;
 pub mod tx_cdc;
 
 use crate::engine::write_tx::TableWriteTx;
@@ -8,8 +10,9 @@ use bytes::Bytes;
 use contracts::{
     slab::{Codec, ExtentPtr, MAX_CHUNK_BYTES, PTR_DELTA_BYTES, PTR_INLINE_BYTES, SlabPort},
     table::{
-        AttributeValue, Item, MAX_ITEM_BYTES, decode_attribute_value_with_limit,
-        encode_item_into_with_limit,
+        AttributeValue, Item, MAX_ITEM_BYTES,
+        codec::{decode_attribute_chunks_with_limit, frame_cap_for_item_limit},
+        decode_attribute_value_with_limit, encode_item_into_with_limit,
     },
 };
 pub use meta::{
@@ -36,6 +39,39 @@ const SLAB_MULTI_CHUNK_BYTES: usize = 256 * 1024;
 const ROW_TAG_INLINE: u8 = 0x00;
 pub(crate) const ROW_TAG_SLAB: u8 = 0x03;
 pub(crate) const ROW_TAG_SLAB_MULTI: u8 = 0x04;
+const ROW_EXPIRED: u8 = 0x80;
+
+pub(crate) fn row_is_expired(raw: &[u8]) -> bool {
+    raw.first().is_some_and(|&tag| {
+        matches!(
+            tag & !ROW_EXPIRED,
+            ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI
+        ) && tag & ROW_EXPIRED != 0
+    })
+}
+
+pub(crate) fn snapshot_row_is_visible(snap: &Snapshot, row_key: &[u8]) -> Result<bool> {
+    Ok(snap
+        .get_with(row_key, |raw| Ok(!row_is_expired(raw)))?
+        .unwrap_or(false))
+}
+
+pub(crate) fn mark_row_expired(raw: &mut [u8]) -> Result<()> {
+    match raw.first_mut() {
+        Some(tag) if matches!(*tag, ROW_TAG_INLINE | ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI) => {
+            *tag |= ROW_EXPIRED;
+            Ok(())
+        }
+        _ => Err(Error::corruption(
+            "invalid row tag while marking TTL expiration",
+        )),
+    }
+}
+
+fn row_payload_tag(tag: u8) -> u8 {
+    tag & !ROW_EXPIRED
+}
+
 const LSI_TAG_INLINE: u8 = 0x00;
 const LSI_TAG_BASE_PTR: u8 = 0x02;
 
@@ -86,7 +122,11 @@ pub fn decode_item_bytes(bytes: &[u8]) -> Result<Item> {
 
 /// Decodes a `GJTB01`-encoded `Item` enforcing `max_item_bytes`.
 pub fn decode_item_bytes_with_limit(bytes: &[u8], max_item_bytes: usize) -> Result<Item> {
-    match decode_attribute_value_with_limit(bytes, max_item_bytes)? {
+    as_item(decode_attribute_value_with_limit(bytes, max_item_bytes)?)
+}
+
+fn as_item(value: AttributeValue) -> Result<Item> {
+    match value {
         AttributeValue::M(map) => Ok(map),
         _ => Err(Error::corruption(
             "expected map attribute for encoded table item",
@@ -99,7 +139,7 @@ pub(crate) fn decode_slab_row_ptrs(raw: &[u8]) -> Result<Vec<ExtentPtr>> {
     let Some((&tag, rest)) = raw.split_first() else {
         return Ok(Vec::new());
     };
-    match tag {
+    match row_payload_tag(tag) {
         ROW_TAG_SLAB => Ok(vec![ExtentPtr::decode(rest)?]),
         ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest),
         _ => Ok(Vec::new()),
@@ -107,38 +147,42 @@ pub(crate) fn decode_slab_row_ptrs(raw: &[u8]) -> Result<Vec<ExtentPtr>> {
 }
 
 fn decode_slab_multi_ptrs(rest: &[u8]) -> Result<Vec<ExtentPtr>> {
-    if rest.len() < 2 {
-        return Err(Error::corruption("truncated ROW_TAG_SLAB_MULTI header"));
-    }
-    let count = u16::from_be_bytes([rest[0], rest[1]]) as usize;
-    if count == 0 {
-        return Err(Error::corruption("ROW_TAG_SLAB_MULTI requires >= 1 chunk"));
-    }
-    let mut offset = 2usize;
+    let (count, mut rest) = slab_multi_header(rest)?;
     let mut ptrs = Vec::with_capacity(count);
     for _ in 0..count {
-        if rest.len().saturating_sub(offset) < 5 {
-            return Err(Error::corruption(
-                "truncated ExtentPtr in ROW_TAG_SLAB_MULTI",
-            ));
-        }
-        let codec_byte = rest[offset + 4];
-        let ptr_len = if codec_byte == Codec::Delta as u8 {
-            PTR_DELTA_BYTES
-        } else {
-            PTR_INLINE_BYTES
-        };
-        let end = offset
-            .checked_add(ptr_len)
-            .filter(|&end| end <= rest.len())
-            .ok_or_else(|| Error::corruption("truncated ExtentPtr in ROW_TAG_SLAB_MULTI"))?;
-        ptrs.push(ExtentPtr::decode(&rest[offset..end])?);
-        offset = end;
+        let (ptr, tail) = take_slab_multi_ptr(rest)?;
+        ptrs.push(ptr);
+        rest = tail;
     }
-    if offset != rest.len() {
+    if !rest.is_empty() {
         return Err(Error::corruption("trailing bytes in ROW_TAG_SLAB_MULTI"));
     }
     Ok(ptrs)
+}
+
+fn slab_multi_header(rest: &[u8]) -> Result<(usize, &[u8])> {
+    let (header, rest) = rest
+        .split_first_chunk::<2>()
+        .ok_or_else(|| Error::corruption("truncated ROW_TAG_SLAB_MULTI header"))?;
+    let count = usize::from(u16::from_be_bytes(*header));
+    if count == 0 || !(count * PTR_INLINE_BYTES..=count * PTR_DELTA_BYTES).contains(&rest.len()) {
+        return Err(Error::corruption(
+            "invalid ROW_TAG_SLAB_MULTI pointer list length",
+        ));
+    }
+    Ok((count, rest))
+}
+
+fn take_slab_multi_ptr(rest: &[u8]) -> Result<(ExtentPtr, &[u8])> {
+    let ptr_len = if rest.get(4) == Some(&(Codec::Delta as u8)) {
+        PTR_DELTA_BYTES
+    } else {
+        PTR_INLINE_BYTES
+    };
+    let (ptr, tail) = rest
+        .split_at_checked(ptr_len)
+        .ok_or_else(|| Error::corruption("truncated ExtentPtr in ROW_TAG_SLAB_MULTI"))?;
+    Ok((ExtentPtr::decode(ptr)?, tail))
 }
 
 /// Schedules post-commit [`SlabPort::release_batch`] calls for `ROW_TAG_SLAB` / `ROW_TAG_SLAB_MULTI`.
@@ -149,6 +193,17 @@ pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>
     let Some((&tag, rest)) = raw.split_first() else {
         return Ok(());
     };
+    release_tagged_slab_tx(tx, tag, rest)
+}
+
+pub(super) fn release_slab_row_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>) -> Result<()> {
+    if let Some((&tag, rest)) = old_raw.and_then(<[u8]>::split_first) {
+        release_tagged_slab_tx(tx, row_payload_tag(tag), rest)?;
+    }
+    Ok(())
+}
+
+fn release_tagged_slab_tx(tx: &mut TableWriteTx, tag: u8, rest: &[u8]) -> Result<()> {
     match tag {
         ROW_TAG_SLAB => {
             tx.schedule_slab_release(ExtentPtr::decode(rest)?);
@@ -163,23 +218,67 @@ pub(crate) fn release_slab_blob_tx(tx: &mut TableWriteTx, old_raw: Option<&[u8]>
     Ok(())
 }
 
+fn checked_total(mut lengths: impl Iterator<Item = usize>) -> Result<usize> {
+    lengths
+        .try_fold(0usize, usize::checked_add)
+        .ok_or_else(|| Error::corruption("slab payload size overflow"))
+}
+
+fn declared_bytes(ptrs: &[ExtentPtr]) -> Result<usize> {
+    checked_total(ptrs.iter().map(|ptr| ptr.raw_len as usize))
+}
+
+fn check_frame_size(size: usize, cap: usize) -> Result<()> {
+    if size > cap {
+        return Err(Error::corruption("invalid table wire frame size"));
+    }
+    Ok(())
+}
+
+fn verified_chunk(ptr: &ExtentPtr, chunk: Bytes) -> Result<Bytes> {
+    if chunk.len() != ptr.raw_len as usize {
+        return Err(Error::corruption("slab chunk length mismatch"));
+    }
+    Ok(chunk)
+}
+
+fn read_single(slab: &dyn SlabPort, ptr: &ExtentPtr) -> Result<Bytes> {
+    verified_chunk(ptr, slab.get(ptr)?)
+}
+
+// At most 4 MiB of full-size writer chunks per batch.
+const READ_BATCH_PTRS: usize = 16;
+
+fn read_chunks(
+    slab: &dyn SlabPort,
+    ptrs: &[ExtentPtr],
+    mut consume: impl FnMut(Bytes),
+) -> Result<()> {
+    for batch in ptrs.chunks(READ_BATCH_PTRS) {
+        let chunks = slab.get_batch(batch)?;
+        if chunks.len() != batch.len() {
+            return Err(Error::corruption("slab chunk count mismatch"));
+        }
+        for (ptr, chunk) in batch.iter().zip(chunks) {
+            consume(verified_chunk(ptr, chunk)?);
+        }
+    }
+    Ok(())
+}
+
 fn decode_slab_payload(slab: &dyn SlabPort, tag: u8, rest: &[u8]) -> Result<RawOrSlab<'static>> {
     match tag {
-        ROW_TAG_SLAB => {
-            let ptr = ExtentPtr::decode(rest)?;
-            Ok(RawOrSlab::Slab(slab.get(&ptr)?))
-        }
+        ROW_TAG_SLAB => Ok(RawOrSlab::Slab(read_single(
+            slab,
+            &ExtentPtr::decode(rest)?,
+        )?)),
         ROW_TAG_SLAB_MULTI => {
             let ptrs = decode_slab_multi_ptrs(rest)?;
-            let chunks = slab.get_batch(&ptrs)?;
-            let total_len: usize = ptrs
-                .iter()
-                .try_fold(0usize, |acc, p| acc.checked_add(p.raw_len as usize))
-                .ok_or_else(|| Error::corruption("ROW_TAG_SLAB_MULTI size overflow"))?;
-            let mut out = Vec::with_capacity(total_len);
-            for chunk in chunks {
-                out.extend_from_slice(&chunk);
-            }
+            let total = declared_bytes(&ptrs)?;
+            let mut out = Vec::new();
+            out.try_reserve_exact(total)
+                .map_err(|_| Error::corruption("slab payload too large"))?;
+            read_chunks(slab, &ptrs, |chunk| out.extend_from_slice(&chunk))?;
             Ok(RawOrSlab::Owned(out))
         }
         _ => Err(Error::corruption("unknown slab payload tag")),
@@ -197,8 +296,8 @@ fn encode_slab_payload_into_tx(
     if payload_len <= chunk_cap {
         let ptr = tx.slab_put_chunk(&out[payload_start..])?;
         release_slab_blob_tx(tx, old_raw)?;
-        out.clear();
-        out.reserve(1 + PTR_INLINE_BYTES);
+        // Owned staging retains the entire allocation until commit. Drop the payload here.
+        *out = Vec::with_capacity(1 + ptr.encoded_len());
         out.push(ROW_TAG_SLAB);
         ptr.encode_into(out)?;
         return Ok(());
@@ -210,8 +309,8 @@ fn encode_slab_payload_into_tx(
     let count = u16::try_from(ptrs.len())
         .map_err(|_| Error::InvalidArgument("multi-slab chunk count exceeds u16::MAX".into()))?;
     release_slab_blob_tx(tx, old_raw)?;
-    out.clear();
-    out.reserve(3 + ptrs.len() * PTR_DELTA_BYTES);
+    let pointer_bytes: usize = ptrs.iter().map(ExtentPtr::encoded_len).sum();
+    *out = Vec::with_capacity(3 + pointer_bytes);
     out.push(ROW_TAG_SLAB_MULTI);
     out.extend_from_slice(&count.to_be_bytes());
     for ptr in &ptrs {
@@ -280,6 +379,12 @@ pub fn encode_row_for_write_tx_with_limit(
     old_raw: Option<&[u8]>,
     max_item_bytes: usize,
 ) -> Result<Vec<u8>> {
+    let old_raw = if old_raw.is_some_and(row_is_expired) {
+        release_slab_row_tx(tx, old_raw)?;
+        None
+    } else {
+        old_raw
+    };
     encode_inline_or_slab_tx(tx, old_raw, |out| {
         encode_item_into_with_limit(item, max_item_bytes, out)
     })
@@ -315,7 +420,26 @@ pub fn decode_row_from_write_tx_with_limit(
 }
 
 fn decode_row_with(raw: &[u8], slab: &dyn SlabPort, max_item_bytes: usize) -> Result<Item> {
-    decode_item_bytes_with_limit(&decode_tagged_or_slab(slab, raw)?, max_item_bytes)
+    let (&tag, body) = raw
+        .split_first()
+        .ok_or_else(|| Error::corruption("empty stored row value"))?;
+    let cap = frame_cap_for_item_limit(max_item_bytes);
+    match row_payload_tag(tag) {
+        ROW_TAG_INLINE => decode_item_bytes_with_limit(body, max_item_bytes),
+        ROW_TAG_SLAB => {
+            let ptr = ExtentPtr::decode(body)?;
+            check_frame_size(ptr.raw_len as usize, cap)?;
+            decode_item_bytes_with_limit(&read_single(slab, &ptr)?, max_item_bytes)
+        }
+        ROW_TAG_SLAB_MULTI => {
+            let ptrs = decode_slab_multi_ptrs(body)?;
+            check_frame_size(declared_bytes(&ptrs)?, cap)?;
+            let mut chunks = Vec::with_capacity(ptrs.len());
+            read_chunks(slab, &ptrs, |chunk| chunks.push(chunk))?;
+            as_item(decode_attribute_chunks_with_limit(&chunks, max_item_bytes)?)
+        }
+        _ => Err(Error::corruption("unknown stored row tag")),
+    }
 }
 
 /// Decodes a strict tagged envelope, borrowing the inline body and rejecting empty/unknown tags.
@@ -327,6 +451,14 @@ pub(crate) fn decode_tagged_or_slab<'a>(
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty tagged payload"))?;
+    decode_tagged_payload(slab, tag, rest)
+}
+
+fn decode_tagged_payload<'a>(
+    slab: &dyn SlabPort,
+    tag: u8,
+    rest: &'a [u8],
+) -> Result<RawOrSlab<'a>> {
     match tag {
         ROW_TAG_INLINE => Ok(RawOrSlab::Inline(rest)),
         ROW_TAG_SLAB | ROW_TAG_SLAB_MULTI => decode_slab_payload(slab, tag, rest),
@@ -334,18 +466,28 @@ pub(crate) fn decode_tagged_or_slab<'a>(
     }
 }
 
+/// Open the first verified extent of a tagged payload and report whether it is the whole frame.
+pub(crate) fn decode_tagged_payload_prefix<'a>(
+    slab: &dyn SlabPort,
+    raw: &'a [u8],
+) -> Result<(RawOrSlab<'a>, bool)> {
+    if let Some((&ROW_TAG_SLAB_MULTI, rest)) = raw.split_first() {
+        let (count, rest) = slab_multi_header(rest)?;
+        let (first, _) = take_slab_multi_ptr(rest)?;
+        return Ok((RawOrSlab::Slab(read_single(slab, &first)?), count == 1));
+    }
+    Ok((decode_tagged_or_slab(slab, raw)?, true))
+}
+
 /// Returns the logical item byte size from a stored row value without loading external payloads.
 pub fn stored_row_logical_bytes(raw: &[u8]) -> Result<usize> {
     let (&tag, rest) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;
-    match tag {
+    match row_payload_tag(tag) {
         ROW_TAG_INLINE => Ok(rest.len()),
         ROW_TAG_SLAB => Ok(ExtentPtr::decode(rest)?.raw_len as usize),
-        ROW_TAG_SLAB_MULTI => decode_slab_multi_ptrs(rest)?
-            .iter()
-            .try_fold(0usize, |acc, p| acc.checked_add(p.raw_len as usize))
-            .ok_or_else(|| Error::corruption("ROW_TAG_SLAB_MULTI logical size overflow")),
+        ROW_TAG_SLAB_MULTI => declared_bytes(&decode_slab_multi_ptrs(rest)?),
         _ => Err(Error::corruption("unknown stored row tag")),
     }
 }
@@ -426,3 +568,6 @@ pub fn decode_raw_or_slab<'a>(slab: &dyn SlabPort, raw: &'a [u8]) -> Result<RawO
 pub(crate) fn decode_raw_or_slab_tx<'a>(tx: &TableWriteTx, raw: &'a [u8]) -> Result<RawOrSlab<'a>> {
     decode_raw_or_slab(tx.slab_port(), raw)
 }
+
+#[cfg(test)]
+mod spill_capacity_tests;

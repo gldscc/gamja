@@ -2,12 +2,15 @@
 //! Storage-Native Auto-RAG core: format-aware UTF-8 chunker, FastCDC/BLAKE3 incremental
 //! chunk diffing, 2-mode Table+Vector indexer, and async P2 outbox worker with `\x82rag_dlq/`.
 
+mod catchup;
 pub mod chunker;
 pub mod diff;
 pub mod indexer;
 mod schema;
 mod store;
 pub mod worker;
+mod worker_backfill;
+mod worker_gen;
 
 pub use chunker::{
     ContentFormat, TextChunk, approx_token_count, chunk_bytes, chunk_text, is_likely_binary,
@@ -22,7 +25,9 @@ pub use indexer::{
     IndexObjectRequest, IndexedObjectOutcome, NoopEmbedder, PolicyRevisionSuperseded,
     chunk_sort_key, default_rag_table_schema, ensure_rag_table, object_partition_key,
 };
+pub use schema::validate_rag_target;
 pub use worker::{AutoRagProcessOutcome, AutoRagWorker, ReplayDlqReport};
+pub use worker_backfill::StagedBackfillChunk;
 
 /// Stable lowercase BLAKE3 digest of the UTF-8 source identity (bucket, NUL, object key).
 /// Shared by metadata index keys and hashed chunk partition keys; preserve the input bytes.

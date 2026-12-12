@@ -28,6 +28,17 @@ use transport::{
 struct UnusedBackend;
 
 impl TableControlPlane for UnusedBackend {
+    fn region(&self) -> &str {
+        "us-east-1"
+    }
+    fn update_table_schema(
+        &self,
+        _: &str,
+        _: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        Err(DynamoError::validation("unexpected test schema update"))
+    }
+
     fn create_table(&self, _: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
         unreachable!()
     }
@@ -324,7 +335,7 @@ fn same_id_delete_recreate_rejects_request_authorized_against_old_incarnation() 
 
     // Step 3: Dispatch PutItem through the pinned request boundary. Storage MUST reject
     // the mismatched incarnation before writing "victim" into the recreated table.
-    let admission = TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+    let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
     let coord = TransactCoordinator::new(Arc::clone(&pinned) as Arc<dyn PartitionExecutor>);
     let err = dispatch_target(
         "DynamoDB_20120810.PutItem",
@@ -389,7 +400,7 @@ fn stale_table_id_with_identical_key_schema_converges_after_authz_lock() {
     let keys = extract_for_table(TargetOp::PutItem, "orders", &put_body, pinned.as_ref()).unwrap();
     assert_eq!(keys, vec!["tenant-1".to_owned()]);
 
-    let admission = TableAdmissionController::new(1024, 16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+    let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
     let coord = TransactCoordinator::new(Arc::clone(&pinned) as Arc<dyn PartitionExecutor>);
 
     // PutItem extraction succeeds on stale v1, hits TableId(10) -> NotFound -> refreshes to v2 -> succeeds!

@@ -16,6 +16,8 @@ mod tests_cluster;
 #[cfg(test)]
 mod tests_namespace_authz;
 #[cfg(test)]
+mod tests_plane_isolation;
+#[cfg(test)]
 mod tests_receive_budget;
 
 pub use config::SqsGatewayConfig;
@@ -87,3 +89,6 @@ impl AsyncGateway for SqsGatewayNode {
         self.shutdown()
     }
 }
+
+#[cfg(test)]
+mod readiness_tests;

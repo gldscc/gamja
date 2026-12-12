@@ -4,7 +4,7 @@ use contracts::table::KeyScalar;
 use std::fmt;
 
 /// Single segment of an attribute document path (`a.b[0].c`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum PathSegment {
     Attr(String),
     Index(usize),
@@ -164,6 +164,18 @@ pub struct UpdatePlan {
     pub removes: Vec<AttrPath>,
     pub adds: Vec<AddAction>,
     pub deletes: Vec<DeleteAction>,
+}
+
+impl UpdatePlan {
+    /// Borrows the target paths of all update actions.
+    pub fn paths(&self) -> impl Iterator<Item = &AttrPath> {
+        self.sets
+            .iter()
+            .map(|action| &action.path)
+            .chain(&self.removes)
+            .chain(self.adds.iter().map(|action| &action.path))
+            .chain(self.deletes.iter().map(|action| &action.path))
+    }
 }
 
 /// Extracted sort-key predicate from a `KeyConditionExpression`.

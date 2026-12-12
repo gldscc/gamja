@@ -4,17 +4,19 @@ use super::SqsEngine;
 use contracts::sqs::{
     AddPermissionReq, BatchResultErrorEntry, CancelMessageMoveTaskReq, CancelMessageMoveTaskResp,
     ChangeMessageVisibilityBatchReq, ChangeMessageVisibilityBatchResp,
-    ChangeMessageVisibilityBatchResultEntry, ChangeMessageVisibilityReq, CreateQueueReq,
-    CreateQueueResp, DeleteMessageBatchReq, DeleteMessageBatchResp, DeleteMessageBatchResultEntry,
-    DeleteMessageReq, DeleteQueueReq, GetQueueAttributesReq, GetQueueAttributesResp,
-    GetQueueUrlReq, GetQueueUrlResp, ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp,
-    ListMessageMoveTasksReq, ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp,
-    ListQueuesReq, ListQueuesResp, MAX_BATCH_ENTRIES, PurgeQueueReq, QueueAuthzInfo,
+    ChangeMessageVisibilityBatchResultEntry, ChangeMessageVisibilityReq, ClaimMessageByCursorReq,
+    ClaimMessageByCursorResp, CreateQueueReq, CreateQueueResp, DeleteMessageBatchReq,
+    DeleteMessageBatchResp, DeleteMessageBatchResultEntry, DeleteMessageReq, DeleteQueueReq,
+    GetQueueAttributesReq, GetQueueAttributesResp, GetQueueUrlReq, GetQueueUrlResp,
+    ListDeadLetterSourceQueuesReq, ListDeadLetterSourceQueuesResp, ListMessageMoveTasksReq,
+    ListMessageMoveTasksResp, ListQueueTagsReq, ListQueueTagsResp, ListQueuesReq, ListQueuesResp,
+    MAX_BATCH_ENTRIES, PeekMessagesReq, PeekMessagesResp, PurgeQueueReq, QueueAuthzInfo,
     ReceiveMessageReq, ReceiveMessageResp, RemovePermissionReq, SendMessageBatchReq,
-    SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageReq, SendMessageResp,
-    SetQueueAttributesReq, SqsError, SqsErrorCode, SqsFuture, SqsPort, SqsResult,
-    StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq, UntagQueueReq,
-    parse_queue_url_parts, validation::validate_batch_entry_id,
+    SendMessageBatchResp, SendMessageBatchResultEntry, SendMessageByIdReq, SendMessageReq,
+    SendMessageResp, SendRedrivenMessageReq, SetQueueAttributesReq, SqsError, SqsErrorCode,
+    SqsFuture, SqsPort, SqsResult, StartMessageMoveTaskReq, StartMessageMoveTaskResp, TagQueueReq,
+    UntagQueueReq, parse_queue_url_parts, redrive_transfer_dedup_id,
+    validation::validate_batch_entry_id,
 };
 use std::collections::HashSet;
 
@@ -170,6 +172,23 @@ impl SqsPort for SqsEngine {
         Box::pin(async move {
             let (queue, rt) = self.resolve_queue(&req.queue_url)?;
             rt.send_message(&queue, crate::cell::SendMessageInput::from_req(req))
+        })
+    }
+
+    fn send_message_by_id<'a>(&'a self, req: &'a SendMessageByIdReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.message.queue_url)?;
+            // Durable caller IDs share the marker store with redrive transfer IDs.
+            let id = format!("send:{}", req.dedup_id);
+            rt.send_message_by_id(&queue, &req.message, &id)
+        })
+    }
+
+    fn send_redriven_message<'a>(&'a self, req: &'a SendRedrivenMessageReq) -> SqsFuture<'a, ()> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.message.queue_url)?;
+            let id = redrive_transfer_dedup_id(&req.source_queue_url, &req.source_message_id);
+            rt.send_message_by_id(&queue, &req.message, &id)
         })
     }
 
@@ -379,5 +398,19 @@ impl SqsPort for SqsEngine {
                 policy_json: queue.policy,
             })
         })
+    }
+
+    fn peek_messages<'a>(&'a self, req: &'a PeekMessagesReq) -> SqsFuture<'a, PeekMessagesResp> {
+        Box::pin(async move {
+            let (queue, rt) = self.resolve_queue(&req.queue_url)?;
+            rt.peek_messages(&queue, req)
+        })
+    }
+
+    fn claim_message_by_cursor<'a>(
+        &'a self,
+        req: &'a ClaimMessageByCursorReq,
+    ) -> SqsFuture<'a, ClaimMessageByCursorResp> {
+        Box::pin(async move { self.claim_by_cursor_impl(req) })
     }
 }

@@ -1,0 +1,51 @@
+image:
+  repository: ghcr.io/gldscc/gamja-operator
+  # Empty `tag` derives from `.Chart.AppVersion` automatically.
+  tag: ""
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+replicaCount: 2
+
+config:
+  # Required. Use the public HTTPS origin that serves STS, e.g. https://sts.gamja.example.com.
+  gamjaEndpoint: ""
+  region: "us-east-1"
+  stsAudience: "gamja-sts"
+  resyncIntervalSeconds: 300
+  maxConcurrentReconciles: 8
+
+leaderElection:
+  leaseName: "gamja-operator-leader"
+  leaseDurationSeconds: 15
+  renewPeriodSeconds: 5
+
+metricsPort: 8080
+
+# Opt-in tenant namespaces where the operator receives a scoped Role + RoleBinding
+# (`gamja-operator-tenant`) for `serviceaccounts/token` (`gamja-stack`) and output ConfigMaps/Secrets.
+tenantNamespaces: []
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+serviceMonitor:
+  enabled: false
+  namespace: ""
+  interval: 15s
+  scrapeTimeout: 10s
+  additionalLabels: {}
+  annotations: {}
+
+resources:
+  requests:
+    cpu: 50m
+    memory: 64Mi
+  limits:
+    cpu: 500m
+    memory: 256Mi
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

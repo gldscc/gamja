@@ -253,7 +253,7 @@ fn gsi_batch_collapses_insert_overwrite_delete_chronologically() -> Result<()> {
 }
 
 #[test]
-fn apply_local_gsi_batch_commits_10_records_in_single_tx_and_drains_cdc_atomically() -> Result<()> {
+fn apply_local_gsi_batch_commits_10_records_and_cursor_in_single_tx() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("gsi-single-tx.img"));
     let bridge = Arc::new(TxCountBridge::default());
@@ -279,30 +279,33 @@ fn apply_local_gsi_batch_commits_10_records_in_single_tx_and_drains_cdc_atomical
 
     let applier = GsiApplier::new(&engine);
     bridge.reset();
-    let applied = applier.apply_local_gsi_batch(tid, 32)?;
+    let applied = applier.apply_local_gsi_batch(tid, 32)?.applied;
     assert_eq!(applied, 10);
     // Physical-cost proof: 1 single execute_write_tx instead of N + 1 (11).
     assert_eq!(bridge.counts(), (1, 1, 1));
 
-    // Watermark advanced, CDC outbox drained, and pending counter decremented atomically.
+    // Mandatory cursor advanced atomically; CDC records remain for time-based retention.
     let snap = store.snapshot()?;
-    let raw_ack = snap.get(&keys::meta_key(tid, b"gsi_ack_seq")?)?;
+    let raw_ack = snap.get(&keys::meta_key(
+        tid,
+        crate::engine::cdc_gate::GSI_CURSOR_META,
+    )?)?;
     assert_eq!(raw_ack.as_deref(), Some(10u64.to_be_bytes().as_slice()));
-    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
+    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 10);
     let remaining = engine.poll_cdc(&PollCdcReq {
         table_id: tid,
         partition_id: PartitionId(1),
         after_sequence: 0,
         limit: 32,
     })?;
-    assert!(remaining.records.is_empty());
+    assert_eq!(remaining.records.len(), 10);
 
     assert_eq!(query_gsi(&engine, tid, "gsi_all", "tag", "hot")?.len(), 10);
     assert_eq!(count_raw_gsi_keys(&store, tid, "gsi_all")?, 10);
 
     // Subsequent poll is a zero-commit no-op.
     bridge.reset();
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 0);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 0);
     assert_eq!(bridge.counts(), (0, 0, 0));
     Ok(())
 }
@@ -333,13 +336,13 @@ fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
         })?;
         assert_eq!(polled.records.len(), 5);
 
-        // Simulate crash after GSI write (before cdc_ack) and duplicate replay of apply_gsi_batch.
+        // Simulate crash after GSI write (before the GSI cursor) and duplicate replay of apply_gsi_batch.
         let applier = GsiApplier::new(&engine);
         applier.apply_gsi_batch(&schema, &polled.records)?;
         applier.apply_gsi_batch(&schema, &polled.records)?;
 
-        // Recovery drain picks up from cdc_ack = 0, converges idempotently, and advances cdc_ack.
-        assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 5);
+        // Recovery drain picks up from cursor = 0, converges idempotently, and advances the cursor.
+        assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 5);
     }
 
     // Reopen Store from disk to verify WAL/B+Tree durability across restart.
@@ -347,8 +350,8 @@ fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
     let reopened_engine = TableEngine::new_for_test(reopened_store.clone());
     let reopened_applier = GsiApplier::new(&reopened_engine);
 
-    assert_eq!(reopened_engine.table_metrics(tid)?.cdc_events_pending, 0);
-    assert_eq!(reopened_applier.apply_local_gsi_batch(tid, 32)?, 0);
+    assert_eq!(reopened_engine.table_metrics(tid)?.cdc_events_pending, 5);
+    assert_eq!(reopened_applier.apply_local_gsi_batch(tid, 32)?.applied, 0);
 
     let live = query_gsi(&reopened_engine, tid, "gsi_all", "tag", "live")?;
     assert_eq!(live.len(), 1);
@@ -360,5 +363,86 @@ fn gsi_batch_replay_and_crash_recovery_idempotency() -> Result<()> {
 
     assert_eq!(count_raw_gsi_keys(&reopened_store, tid, "gsi_all")?, 2);
     assert_eq!(count_raw_gsi_keys(&reopened_store, tid, "gsi_inc")?, 2);
+    Ok(())
+}
+
+#[test]
+fn cdc_retention_one_second_soak_survives_k4_restart_and_failover() -> Result<()> {
+    use crate::test_support::{
+        K4TableCluster, assert_primary_to_follower_failover_parity, assert_zero_residual_storage,
+    };
+    use contracts::table::{StreamSpecification, StreamViewType};
+    let mut cluster = K4TableCluster::new("cdc-retention")?;
+    let time = Arc::new(AtomicU64::new(1_700_000_000_000));
+    let tid = TableId(913);
+    let mut schema = gsi_schema(tid);
+    schema.incarnation = 1;
+    schema.stream_specification = Some(StreamSpecification {
+        enabled: true,
+        view_type: Some(StreamViewType::KeysOnly),
+        label_ms: 1,
+    });
+    let make_engine = |engine: &TableEngine| {
+        let time = Arc::clone(&time);
+        engine
+            .clone()
+            .with_clock(Arc::new(move || time.load(Ordering::Relaxed)))
+            .with_cdc_retention_ms(1000)
+    };
+    let keys = (0..cluster.shard_count())
+        .map(|shard| vec![tkey(&format!("key-{shard}"), Some(1))])
+        .collect::<Vec<_>>();
+    for engine in &cluster.primary_engines {
+        engine.create_table(&schema)?;
+    }
+    for round in 0..12 {
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            let eng = make_engine(engine);
+            put(
+                &eng,
+                tid,
+                gsi_item(
+                    &format!("key-{shard}"),
+                    1,
+                    "live",
+                    round,
+                    "cat",
+                    &format!("round-{round}-shard-{shard}-{}", "a".repeat(8 * 1024)),
+                ),
+            )?;
+            let applier = GsiApplier::new(&eng);
+            assert_eq!(applier.apply_local_gsi_batch(tid, 4)?.applied, 1);
+            assert!(applier.reclaim_expired_cdc(tid, 4)? <= 1);
+            assert_eq!(eng.table_metrics(tid)?.cdc_events_pending, 1);
+        }
+        let live_bytes = cluster.slab.cas_index().live_bytes();
+        assert!(live_bytes > 0);
+        assert!(live_bytes <= cluster.shard_count() as u64 * 64 * 1024);
+        time.fetch_add(1000, Ordering::Relaxed);
+    }
+    assert_primary_to_follower_failover_parity(&mut cluster, tid, &keys)?;
+    for (primary, follower) in cluster
+        .primary_engines
+        .iter()
+        .zip(cluster.follower_engines.iter())
+    {
+        let req = PollCdcReq {
+            table_id: tid,
+            partition_id: PartitionId(1),
+            after_sequence: 0,
+            limit: 4,
+        };
+        let expected = primary.poll_cdc(&req)?;
+        assert_eq!(expected.records.len(), 1);
+        assert_eq!(follower.poll_cdc(&req)?, expected);
+        let eng = make_engine(primary);
+        let applier = GsiApplier::new(&eng);
+        assert_eq!(applier.apply_local_gsi_batch(tid, 4)?.applied, 0);
+        assert_eq!(applier.reclaim_expired_cdc(tid, 4)?, 1);
+        assert!(follower.poll_cdc(&req)?.records.is_empty());
+        eng.delete_table(tid)?;
+    }
+    assert_zero_residual_storage(&cluster.primary_stores, &[tid], &cluster.slab)?;
+    assert_zero_residual_storage(&cluster.follower_stores, &[tid], &cluster.slab)?;
     Ok(())
 }

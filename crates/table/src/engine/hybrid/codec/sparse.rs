@@ -142,6 +142,14 @@ pub struct ColdSparseManifest {
 }
 
 impl ColdSparseManifest {
+    /// Total logical byte length of the cold buckets retained by this manifest.
+    pub(crate) fn total_logical_bytes(&self) -> u64 {
+        self.buckets
+            .values()
+            .map(|ptr| u64::from(ptr.raw_len))
+            .sum()
+    }
+
     pub fn meta_key(table_id: TableId, sidx_id: u32) -> Result<Vec<u8>> {
         crate::keys::sparse_cold_meta_key(table_id, sidx_id)
     }

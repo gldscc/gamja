@@ -1,12 +1,17 @@
-//! Zero-copy condition/filter evaluation and canonical attribute comparison.
+//! Zero-copy condition/filter evaluation, canonical comparison, and set algebra.
 
 pub use super::key_condition::extract_key_condition;
 pub use super::projection::{apply_projection, apply_projection_refs};
 
 use super::ast::{AttrPath, Comparator, ConditionNode, Operand, PathSegment};
-use contracts::table::{AttributeValue, Item, cmp_number_str};
+use contracts::table::{AttributeValue, Item, cmp_number_str, item::CanonicalNumber};
 use model::{Error, Result};
-use std::{borrow::Cow, cmp::Ordering, collections::BTreeMap};
+use std::{
+    borrow::Cow,
+    cmp::Ordering,
+    collections::{BTreeMap, HashSet},
+    hash::Hash,
+};
 
 /// Resolves a document path inside `item` by borrowing without cloning.
 pub fn resolve_path<'a>(item: &'a Item, path: &AttrPath) -> Option<&'a AttributeValue> {
@@ -291,34 +296,8 @@ pub fn attr_eq(lhs: &AttributeValue, rhs: &AttributeValue) -> Result<bool> {
             }
             Ok(true)
         }
-        AttributeValue::Ss(a) => Ok(matches!(
-            rhs,
-            AttributeValue::Ss(b) if a.len() == b.len() && a.iter().all(|x| b.contains(x))
-        )),
-        AttributeValue::Bs(a) => Ok(matches!(
-            rhs,
-            AttributeValue::Bs(b) if a.len() == b.len() && a.iter().all(|x| b.contains(x))
-        )),
-        AttributeValue::Ns(a) => {
-            let AttributeValue::Ns(b) = rhs else {
-                return Ok(false);
-            };
-            if a.len() != b.len() {
-                return Ok(false);
-            }
-            for x in a {
-                let mut found = false;
-                for y in b {
-                    if cmp_number_str(x, y)? == Ordering::Equal {
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
+        AttributeValue::Ss(_) | AttributeValue::Ns(_) | AttributeValue::Bs(_) => {
+            SetPair::new(lhs, rhs).map_or(Ok(false), SetPair::equals)
         }
         AttributeValue::V(a) => Ok(matches!(rhs, AttributeValue::V(b) if a == b)),
         AttributeValue::SparseVector(a) => {
@@ -326,6 +305,273 @@ pub fn attr_eq(lhs: &AttributeValue, rhs: &AttributeValue) -> Result<bool> {
         }
         AttributeValue::MultiVector(a) => {
             Ok(matches!(rhs, AttributeValue::MultiVector(b) if a == b))
+        }
+    }
+}
+
+/// Two set attributes of the same type, borrowed for set algebra.
+pub(super) enum SetPair<'a> {
+    Strings(&'a [String], &'a [String]),
+    Numbers(&'a [String], &'a [String]),
+    Binaries(&'a [Vec<u8>], &'a [Vec<u8>]),
+}
+
+impl<'a> SetPair<'a> {
+    /// Borrow two attributes if both are sets of the same type.
+    pub(super) fn new(left: &'a AttributeValue, right: &'a AttributeValue) -> Option<Self> {
+        match (left, right) {
+            (AttributeValue::Ss(left), AttributeValue::Ss(right)) => {
+                Some(Self::Strings(left, right))
+            }
+            (AttributeValue::Ns(left), AttributeValue::Ns(right)) => {
+                Some(Self::Numbers(left, right))
+            }
+            (AttributeValue::Bs(left), AttributeValue::Bs(right)) => {
+                Some(Self::Binaries(left, right))
+            }
+            _ => None,
+        }
+    }
+
+    /// Compare set members without regard to their order or decimal spelling.
+    pub(super) fn equals(self) -> Result<bool> {
+        match self {
+            Self::Strings(left, right) => sets_equal(left, right, Ok),
+            Self::Numbers(left, right) => sets_equal(left, right, |n| CanonicalNumber::parse(n)),
+            Self::Binaries(left, right) => sets_equal(left, right, Ok),
+        }
+    }
+
+    /// Retain the left members, then append new right members in input order.
+    pub(super) fn union(self) -> Result<AttributeValue> {
+        match self {
+            Self::Strings(left, right) => set_union(left, right, Ok).map(AttributeValue::Ss),
+            Self::Numbers(left, right) => {
+                set_union(left, right, |n| CanonicalNumber::parse(n)).map(AttributeValue::Ns)
+            }
+            Self::Binaries(left, right) => set_union(left, right, Ok).map(AttributeValue::Bs),
+        }
+    }
+
+    /// Retain the left members absent from the right set, in their original order.
+    /// An empty result removes the attribute.
+    pub(super) fn difference(self) -> Result<Option<AttributeValue>> {
+        match self {
+            Self::Strings(left, right) => {
+                Ok(set_difference(left, right, Ok)?.map(AttributeValue::Ss))
+            }
+            Self::Numbers(left, right) => {
+                Ok(set_difference(left, right, |n| CanonicalNumber::parse(n))?
+                    .map(AttributeValue::Ns))
+            }
+            Self::Binaries(left, right) => {
+                Ok(set_difference(left, right, Ok)?.map(AttributeValue::Bs))
+            }
+        }
+    }
+}
+
+fn index_set<'a, T, K: Eq + Hash>(
+    members: &'a [T],
+    key: &mut impl FnMut(&'a T) -> Result<K>,
+) -> Result<HashSet<K>> {
+    let mut index = HashSet::with_capacity(members.len());
+    for member in members {
+        index.insert(key(member)?);
+    }
+    Ok(index)
+}
+
+fn sets_equal<'a, T, K: Eq + Hash>(
+    left: &'a [T],
+    right: &'a [T],
+    mut key: impl FnMut(&'a T) -> Result<K>,
+) -> Result<bool> {
+    if left.len() != right.len() {
+        return Ok(false);
+    }
+    let right_index = index_set(right, &mut key)?;
+    for member in left {
+        if !right_index.contains(&key(member)?) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn set_union<'a, T: Clone, K: Eq + Hash>(
+    left: &'a [T],
+    right: &'a [T],
+    mut key: impl FnMut(&'a T) -> Result<K>,
+) -> Result<Vec<T>> {
+    let mut seen = index_set(left, &mut key)?;
+    let mut result = left.to_vec();
+    for member in right {
+        if seen.insert(key(member)?) {
+            result.push(member.clone());
+        }
+    }
+    Ok(result)
+}
+
+fn set_difference<'a, T: Clone, K: Eq + Hash>(
+    left: &'a [T],
+    right: &'a [T],
+    mut key: impl FnMut(&'a T) -> Result<K>,
+) -> Result<Option<Vec<T>>> {
+    let right_index = index_set(right, &mut key)?;
+    let mut result = Vec::new();
+    for member in left {
+        if !right_index.contains(&key(member)?) {
+            result.push(member.clone());
+        }
+    }
+    Ok((!result.is_empty()).then_some(result))
+}
+
+#[cfg(test)]
+mod set_algebra_tests {
+    use super::*;
+    use crate::expr::CompiledUpdate;
+    use contracts::table::{
+        AttributeType, KeyAttribute, KeyScalar, KeySchema, ReturnValues, TableKey, UpdateExpr,
+    };
+    use std::{cell::Cell, hash::Hasher};
+
+    fn assert_set_algebra(
+        left: AttributeValue,
+        equal: AttributeValue,
+        right: AttributeValue,
+        union: AttributeValue,
+        difference: AttributeValue,
+    ) {
+        assert!(attr_eq(&left, &equal).unwrap());
+        assert!(!attr_eq(&left, &right).unwrap());
+
+        let key = TableKey {
+            pk: KeyScalar::String("item".into()),
+            sk: None,
+        };
+        let schema = KeySchema {
+            partition_key: KeyAttribute {
+                name: "pk".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        };
+        let item = Item::from([
+            ("pk".into(), AttributeValue::S("item".into())),
+            ("data_set".into(), left),
+        ]);
+        let apply = |expression: &str, operand| {
+            let expr = UpdateExpr {
+                expression: expression.into(),
+                expr_attr_names: BTreeMap::new(),
+                expr_attr_values: BTreeMap::from([(":rhs".into(), operand)]),
+            };
+            let (mut updated, _) = CompiledUpdate::compile(&expr)
+                .unwrap()
+                .apply(Some(&item), &key, &schema, ReturnValues::None)
+                .unwrap();
+            updated.remove("data_set")
+        };
+        assert_eq!(apply("ADD data_set :rhs", right.clone()), Some(union));
+        assert_eq!(apply("DELETE data_set :rhs", right), Some(difference));
+        assert_eq!(apply("DELETE data_set :rhs", equal), None);
+    }
+
+    #[test]
+    fn set_algebra_preserves_order_and_decimal_identity() {
+        let strings = |members: &[&str]| {
+            AttributeValue::Ss(members.iter().map(|member| (*member).into()).collect())
+        };
+        assert_set_algebra(
+            strings(&["c", "a", "b"]),
+            strings(&["b", "c", "a"]),
+            strings(&["d", "a", "e"]),
+            strings(&["c", "a", "b", "d", "e"]),
+            strings(&["c", "b"]),
+        );
+
+        let numbers = |members: &[&str]| {
+            AttributeValue::Ns(members.iter().map(|member| (*member).into()).collect())
+        };
+        assert_set_algebra(
+            numbers(&["3.0", "1.0", "-0"]),
+            numbers(&["0.0", "3e0", "1"]),
+            numbers(&["2e0", "1", "-4.00"]),
+            numbers(&["3.0", "1.0", "-0", "2e0", "-4.00"]),
+            numbers(&["3.0", "-0"]),
+        );
+
+        let binaries = |members: &[u8]| {
+            AttributeValue::Bs(members.iter().map(|&member| vec![0, member]).collect())
+        };
+        assert_set_algebra(
+            binaries(&[3, 1, 2]),
+            binaries(&[2, 3, 1]),
+            binaries(&[4, 1, 5]),
+            binaries(&[3, 1, 2, 4, 5]),
+            binaries(&[3, 2]),
+        );
+    }
+
+    struct CountedKey<'a> {
+        number: CanonicalNumber,
+        comparisons: &'a Cell<usize>,
+    }
+
+    impl PartialEq for CountedKey<'_> {
+        fn eq(&self, other: &Self) -> bool {
+            self.comparisons.set(self.comparisons.get() + 1);
+            self.number == other.number
+        }
+    }
+
+    impl Eq for CountedKey<'_> {}
+
+    impl Hash for CountedKey<'_> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.number.hash(state);
+        }
+    }
+
+    #[test]
+    fn set_algebra_member_work_scales_linearly() {
+        for size in [64, 256, 1024] {
+            let left: Vec<_> = (0..size).map(|i| i.to_string()).collect();
+            let reversed: Vec<_> = (0..size).rev().map(|i| format!("{i}.0")).collect();
+            let disjoint: Vec<_> = (size..2 * size).map(|i| format!("{i}.0")).collect();
+
+            let normalizations = Cell::new(0);
+            let comparisons = Cell::new(0);
+            let key = |raw: &String| {
+                normalizations.set(normalizations.get() + 1);
+                Ok(CountedKey {
+                    number: CanonicalNumber::parse(raw)?,
+                    comparisons: &comparisons,
+                })
+            };
+            let check_work = |operation| {
+                let total_members = 2 * size;
+                assert_eq!(
+                    normalizations.replace(0),
+                    total_members,
+                    "{operation} at {size}"
+                );
+                // Allow hash table collisions while excluding a scan of every counterpart.
+                assert!(
+                    comparisons.replace(0) <= 8 * total_members,
+                    "{operation} at {size} exceeded the linear comparison bound",
+                );
+            };
+
+            assert!(sets_equal(&left, &reversed, key).unwrap());
+            check_work("equality");
+            assert_eq!(set_union(&left, &disjoint, key).unwrap().len(), 2 * size);
+            check_work("ADD");
+            assert_eq!(set_difference(&left, &disjoint, key).unwrap(), Some(left));
+            check_work("DELETE");
         }
     }
 }

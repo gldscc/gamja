@@ -16,7 +16,9 @@ mod function;
 mod kvstore;
 mod sqs;
 
-/// Canonical `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
+/// Canonical `_gamja.auth.*` / `_gamja.idp.*` / `_gamja.vault.*` platform table names (single spelling SSOT).
+pub const AUTH_DENIALS_TABLE: &str = "_gamja.auth.denials";
+pub use super::denial::ATTR_TTL as AUTH_DENIALS_TTL_ATTR;
 pub const IDP_DIRECTORY_TABLE: &str = "_gamja.idp.directory";
 pub const IDP_OIDC_TABLE: &str = "_gamja.idp.oidc";
 pub const IDP_TOKENS_TABLE: &str = "_gamja.idp.tokens";
@@ -25,12 +27,12 @@ pub const VAULT_KMS_AUDIT_TABLE: &str = "_gamja.vault.kms_audit";
 
 pub use function::{
     ESM_BY_POLL_STATE_INDEX, FUNCTION_ALIAS_BY_TARGET_INDEX, FUNCTION_ALIAS_RECORD_TARGET_FIELD,
-    FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_ROW_PAYLOAD_ATTR,
-    function_alias_target_key, function_alias_target_key_from_payload, function_alias_target_range,
-    function_aliases_spec, function_event_invoke_configs_spec,
-    function_event_source_mapping_claims_spec, function_event_source_mappings_spec,
-    function_functions_spec, function_platform_table_specs, function_policies_spec,
-    function_versions_spec,
+    FUNCTION_ALIAS_TARGET_KEY_ATTR, FUNCTION_ALIASES_TABLE, FUNCTION_INVOCATIONS_TABLE,
+    FUNCTION_INVOCATIONS_TTL_ATTR, FUNCTION_ROW_PAYLOAD_ATTR, function_alias_target_key,
+    function_alias_target_key_from_payload, function_alias_target_range, function_aliases_spec,
+    function_event_invoke_configs_spec, function_event_source_mapping_claims_spec,
+    function_event_source_mappings_spec, function_functions_spec, function_invocations_spec,
+    function_platform_table_specs, function_policies_spec, function_versions_spec,
 };
 pub use kvstore::{
     KVSTORE_CLUSTERS_TABLE, KVSTORE_DATA_TABLE, KVSTORE_PUBSUB_TABLE, kvstore_clusters_spec,
@@ -117,6 +119,28 @@ pub fn auth_sessions_spec() -> EnsurePlatformTableSpec {
         Some(("sk", AttributeType::String)),
         vec![epoch_gsi(), key_gsi()],
         Some("ttl_secs"),
+    )
+}
+
+/// Denial ingestion may insert a request once. Every gateway shares this wire condition.
+pub fn auth_denials_insert_condition() -> super::ConditionExpr {
+    super::ConditionExpr {
+        expression: format!("attribute_not_exists({})", super::denial::ATTR_REQUEST_ID),
+        expr_attr_names: Default::default(),
+        expr_attr_values: Default::default(),
+    }
+}
+
+/// Canonical access-denial audit table (`_gamja.auth.denials`), keyed by `(account, request_id)`
+/// with a 7-day native TTL attribute (`ttl`).
+pub fn auth_denials_spec() -> EnsurePlatformTableSpec {
+    spec(
+        PlatformService::Auth,
+        AUTH_DENIALS_TABLE,
+        (super::denial::ATTR_ACCOUNT, AttributeType::String),
+        Some((super::denial::ATTR_REQUEST_ID, AttributeType::String)),
+        Vec::new(),
+        Some(AUTH_DENIALS_TTL_ATTR),
     )
 }
 

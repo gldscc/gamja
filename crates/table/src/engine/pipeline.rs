@@ -4,10 +4,10 @@ use crate::{
     engine::{
         TableEngine, WriteContext, WriteOpKind,
         cdc_gate::CdcEmission,
-        codec::decode_row_from_snapshot_with_limit,
+        codec::{decode_row_from_snapshot_with_limit, row_is_expired},
         projection::{
             ItemTransition, apply_item_transition, enforce_split_range_snapshot,
-            enforce_split_range_tx, load_row_tx_with_limit, validate_key_against_schema,
+            enforce_split_range_tx, load_row_preimage_tx, validate_key_against_schema,
             validate_platform_key_not_reserved,
         },
         tx_2pc::enforce_no_active_2pc_lock,
@@ -41,20 +41,6 @@ pub(crate) struct PreparedDelete<'a> {
     pub cond: Option<CompiledCondition<'a>>,
 }
 
-pub(super) fn load_existing_row(
-    tx: &TableWriteTx,
-    table_id: TableId,
-    key: &TableKey,
-    max_item_bytes: usize,
-) -> Result<(Option<Item>, usize)> {
-    Ok(
-        match load_row_tx_with_limit(tx, table_id, key, max_item_bytes)? {
-            Some((doc, len)) => (Some(doc), len),
-            None => (None, 0),
-        },
-    )
-}
-
 pub(crate) fn check_condition(
     cond: Option<&CompiledCondition<'_>>,
     old_item: Option<&Item>,
@@ -73,11 +59,14 @@ pub(super) fn decode_and_project_row(
     raw: &[u8],
     proj: Option<&CompiledProjection>,
     max_item_bytes: usize,
-) -> Result<Item> {
+) -> Result<Option<Item>> {
+    if row_is_expired(raw) {
+        return Ok(None);
+    }
     let doc = decode_row_from_snapshot_with_limit(snap, slab, raw, max_item_bytes)?;
     match proj {
-        Some(p) => p.apply(&doc),
-        None => Ok(doc),
+        Some(p) => p.apply(&doc).map(Some),
+        None => Ok(Some(doc)),
     }
 }
 
@@ -93,40 +82,41 @@ fn load_projected_row(
     snap.get_with(&r_key, |raw| {
         decode_and_project_row(snap, slab, raw, proj, max_item_bytes)
     })
+    .map(Option::flatten)
 }
 
 impl TableEngine {
     pub(crate) fn prepare_get_item(
         &self,
         req: &GetItemReq,
-    ) -> Result<(Arc<TableSchema>, Option<CompiledProjection>)> {
+    ) -> Result<(Snapshot, TableSchema, Option<CompiledProjection>)> {
         req.validate()?;
-        let schema = self.get_table_schema(req.table_id)?;
-        validate_key_against_schema(&req.key, &schema.key_schema)?;
         if req.consistent_read {
             let pk_ord = req.key.pk.encode_order_key()?;
             self.bridge.read_fence(req.table_id, Some(&pk_ord))?;
         }
+        // A consistency barrier can admit a same-ID replacement. Pin the schema
+        // and the row to the same post-barrier generation.
+        let snap = self.store.snapshot()?;
+        let schema = self.point_read_schema(&snap, req.table_id)?;
+        validate_key_against_schema(&req.key, &schema.key_schema)?;
         let proj = req
             .projection_expr
             .as_deref()
             .map(|p| CompiledProjection::compile(p, &req.expr_attr_names))
             .transpose()?;
-        Ok((schema, proj))
+        Ok((snap, schema, proj))
     }
 
     pub(crate) fn prepare_put_item<'a>(&self, req: &'a PutItemReq) -> Result<PreparedPut<'a>> {
         req.table_id.validate()?;
         let schema = self.get_table_schema(req.table_id)?;
-        let max_item_bytes = schema.max_item_bytes();
-        req.validate_with_limit(max_item_bytes)?;
+        let condition = req.validate_for_compile(schema.max_item_bytes())?;
         let key = TableKey::from_item(&req.item, &schema.key_schema)?;
         validate_key_against_schema(&key, &schema.key_schema)?;
         validate_platform_key_not_reserved(&schema, &key)?;
-        let cond = req
-            .condition
-            .as_ref()
-            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+        let cond = condition
+            .map(CompiledCondition::compile_validated)
             .transpose()?;
         Ok(PreparedPut { schema, key, cond })
     }
@@ -137,15 +127,13 @@ impl TableEngine {
     ) -> Result<PreparedUpdate<'a>> {
         req.table_id.validate()?;
         let schema = self.get_table_schema(req.table_id)?;
-        let max_item_bytes = schema.max_item_bytes();
-        req.validate_with_limit(max_item_bytes)?;
+        let expressions = req.validate_for_compile(schema.max_item_bytes())?;
         validate_key_against_schema(&req.key, &schema.key_schema)?;
         validate_platform_key_not_reserved(&schema, &req.key)?;
-        let compiled_update = CompiledUpdate::compile_with_limit(&req.update, max_item_bytes)?;
-        let cond = req
+        let compiled_update = CompiledUpdate::compile_validated(expressions.update)?;
+        let cond = expressions
             .condition
-            .as_ref()
-            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+            .map(CompiledCondition::compile_validated)
             .transpose()?;
         Ok(PreparedUpdate {
             schema,
@@ -158,14 +146,12 @@ impl TableEngine {
         &self,
         req: &'a DeleteItemReq,
     ) -> Result<PreparedDelete<'a>> {
-        req.validate()?;
+        // Delete requests use the standard expression limit, which every table supports.
+        let condition = req.validate_for_compile()?;
         let schema = self.get_table_schema(req.table_id)?;
         validate_key_against_schema(&req.key, &schema.key_schema)?;
-        let max_item_bytes = schema.max_item_bytes();
-        let cond = req
-            .condition
-            .as_ref()
-            .map(|c| CompiledCondition::compile_with_limit(c, max_item_bytes))
+        let cond = condition
+            .map(CompiledCondition::compile_validated)
             .transpose()?;
         Ok(PreparedDelete { schema, cond })
     }
@@ -219,30 +205,28 @@ impl TableEngine {
         enforce_split_range_tx(tx, req.table_id, &key.pk)?;
         let r_key = keys::row_key(req.table_id, key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        let (old_item, old_bytes) =
-            load_existing_row(tx, req.table_id, key, schema.max_item_bytes())?;
-        check_condition(cond, old_item.as_ref(), ConditionCheck::Put)?;
+        let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+        check_condition(cond, old.logical_item(), ConditionCheck::Put)?;
         apply_item_transition(
             tx,
             ItemTransition {
                 schema: &schema,
                 partition_id: self.default_partition_id,
                 key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
+                old_item: old.item.as_ref(),
+                old_logical_bytes: old.logical_bytes,
                 new_item: Some(&req.item),
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
                 cdc: CdcEmission::DemandGated,
             },
         )?;
-        compute_put_delete_return(req.return_values, old_item.as_ref(), Some(&req.item))
+        compute_put_delete_return(req.return_values, old.logical_item(), Some(&req.item))
     }
 
     pub(crate) fn get_item_impl(&self, req: &GetItemReq) -> Result<GetItemResp> {
-        let (schema, proj) = self.prepare_get_item(req)?;
+        let (snap, schema, proj) = self.prepare_get_item(req)?;
         self.with_table_io_class(&schema, || {
-            let snap = self.store.snapshot()?;
             enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
             let item = load_projected_row(
                 &snap,
@@ -312,10 +296,10 @@ impl TableEngine {
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        let (old_item, old_bytes) = load_existing_row(tx, req.table_id, &req.key, max_item_bytes)?;
-        check_condition(cond, old_item.as_ref(), ConditionCheck::Update)?;
+        let old = load_row_preimage_tx(tx, &r_key, max_item_bytes)?;
+        check_condition(cond, old.logical_item(), ConditionCheck::Update)?;
         let (new_item, returned) = compiled_update.apply_with_limit(
-            old_item.as_ref(),
+            old.logical_item(),
             &req.key,
             &schema.key_schema,
             req.return_values,
@@ -327,8 +311,8 @@ impl TableEngine {
                 schema: &schema,
                 partition_id: self.default_partition_id,
                 key: &req.key,
-                old_item: old_item.as_ref(),
-                old_logical_bytes: old_bytes,
+                old_item: old.item.as_ref(),
+                old_logical_bytes: old.logical_bytes,
                 new_item: Some(&new_item),
                 preencoded_raw: None,
                 timestamp_ms: now_ms,
@@ -385,18 +369,17 @@ impl TableEngine {
         enforce_split_range_tx(tx, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
         enforce_no_active_2pc_lock(tx, &r_key, None, now_ms)?;
-        let (old_item, old_bytes) =
-            load_existing_row(tx, req.table_id, &req.key, schema.max_item_bytes())?;
-        check_condition(cond, old_item.as_ref(), ConditionCheck::Delete)?;
-        if old_item.is_some() {
+        let old = load_row_preimage_tx(tx, &r_key, schema.max_item_bytes())?;
+        check_condition(cond, old.logical_item(), ConditionCheck::Delete)?;
+        if old.item.is_some() {
             apply_item_transition(
                 tx,
                 ItemTransition {
                     schema: &schema,
                     partition_id: self.default_partition_id,
                     key: &req.key,
-                    old_item: old_item.as_ref(),
-                    old_logical_bytes: old_bytes,
+                    old_item: old.item.as_ref(),
+                    old_logical_bytes: old.logical_bytes,
                     new_item: None,
                     preencoded_raw: None,
                     timestamp_ms: now_ms,
@@ -404,7 +387,7 @@ impl TableEngine {
                 },
             )?;
         }
-        compute_put_delete_return(req.return_values, old_item.as_ref(), None)
+        compute_put_delete_return(req.return_values, old.logical_item(), None)
     }
 }
 
@@ -441,6 +424,8 @@ mod incarnation_fence_tests {
             throughput: ProvisionedThroughput::default(),
             created_at_ms,
             incarnation: 0,
+            stream_specification: None,
+            schema_version: 0,
         }
     }
 
@@ -582,15 +567,30 @@ mod incarnation_fence_tests {
                 crate::engine::schema_cache::global_table_id_key(template.id).unwrap();
             let local_schema_key = crate::keys::meta_key(template.id, b"schema").unwrap();
             let snap = store.snapshot().unwrap();
-            let v2_val = snap
+            let v3_val = snap
                 .get(&global_id_key)
                 .unwrap()
-                .expect("v2 schema present");
-            let v2_bytes = v2_val.as_ref();
-            assert_eq!(v2_bytes[6], 10, "new writes must persist TableSchemaV2");
-            assert!(v2_bytes.len() > 15);
-            let mut v1_bytes = v2_bytes[..v2_bytes.len() - 8].to_vec();
+                .expect("v3 schema present");
+            let v3_bytes = v3_val.as_ref();
+            assert_eq!(v3_bytes[6], 11, "new writes must persist TableSchemaV3");
+            assert!(v3_bytes.len() > 24);
+            // Verify golden pre-upgrade v2 bytes (tag 10, without v3 schema_version + stream_spec
+            // suffix) still decode cleanly with default stream/version fields.
+            let mut v2_bytes = v3_bytes[..v3_bytes.len() - 9].to_vec();
+            v2_bytes[6] = 10; // legacy FrameKind::TableSchemaV2 (v2)
+            let decoded_v2 = contracts::table::decode_table_schema(&v2_bytes).unwrap();
+            assert_ne!(decoded_v2.incarnation, 0);
+            assert_eq!(decoded_v2.schema_version, 0);
+            assert_eq!(decoded_v2.stream_specification, None);
+
+            // Strip v3 suffix (8-byte schema_version + 1-byte None stream_specification) and
+            // v2 incarnation (8 bytes) to synthesize exact pre-upgrade v1 bytes.
+            let mut v1_bytes = v3_bytes[..v3_bytes.len() - 17].to_vec();
             v1_bytes[6] = 2; // legacy FrameKind::TableSchema (v1)
+            let decoded_v1 = contracts::table::decode_table_schema(&v1_bytes).unwrap();
+            assert_eq!(decoded_v1.incarnation, 0);
+            assert_eq!(decoded_v1.schema_version, 0);
+            assert_eq!(decoded_v1.stream_specification, None);
 
             store
                 .commit_kv_ops(
@@ -609,6 +609,8 @@ mod incarnation_fence_tests {
 
         let reopened = engine.get_table_schema(template.id).unwrap();
         assert_eq!(reopened.incarnation, 0);
+        assert_eq!(reopened.schema_version, 0);
+        assert_eq!(reopened.stream_specification, None);
         let table_name = contracts::table::TableName::parse(&template.name).unwrap();
         assert_eq!(
             engine.get_table_schema_by_name(&table_name).unwrap(),
@@ -700,3 +702,6 @@ mod incarnation_fence_tests {
             .unwrap();
     }
 }
+
+#[cfg(test)]
+mod point_read_tests;

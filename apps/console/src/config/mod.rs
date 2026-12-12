@@ -47,6 +47,8 @@ pub struct ConsoleConfig {
     pub trusted_proxy_cidrs: Vec<String>,
     #[serde(default)]
     pub s3_endpoint: Option<String>,
+    #[serde(default = "default_function_region")]
+    pub function_region: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub table_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -57,6 +59,10 @@ pub struct ConsoleConfig {
     pub nfs_public_port: u16,
     #[serde(default)]
     pub registry_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdb_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rdb_region: Option<String>,
     #[serde(default = "default_max_upload_bytes")]
     pub max_upload_bytes: u64,
     #[serde(default = "default_max_pending_upload_bytes")]
@@ -97,11 +103,14 @@ impl Default for ConsoleConfig {
             trusted_proxy_ips: origin.trusted_proxy_ips,
             trusted_proxy_cidrs: origin.trusted_proxy_cidrs,
             s3_endpoint: endpoints.s3_endpoint,
+            function_region: default_function_region(),
             table_endpoint: endpoints.table_endpoint,
             webdav_endpoint: endpoints.webdav_endpoint,
             nfs_public_host: endpoints.nfs_public_host,
             nfs_public_port: endpoints.nfs_public_port,
             registry_endpoint: endpoints.registry_endpoint,
+            rdb_endpoint: endpoints.rdb_endpoint,
+            rdb_region: endpoints.rdb_region,
             max_upload_bytes: uploads.max_upload_bytes,
             max_pending_upload_bytes: uploads.max_pending_upload_bytes,
             max_upload_sessions: uploads.max_upload_sessions,
@@ -126,6 +135,7 @@ impl ConsoleConfig {
             drain_timeout_seconds: self.drain_timeout_seconds,
             agent_wait_seconds: self.agent_wait_seconds,
             bootstrap: self.bootstrap.as_ref(),
+            plane_isolation: None,
         }
     }
 
@@ -141,6 +151,7 @@ impl ConsoleConfig {
             drain_timeout_seconds: &mut self.drain_timeout_seconds,
             agent_wait_seconds: &mut self.agent_wait_seconds,
             bootstrap: &mut self.bootstrap,
+            plane_isolation: None,
         }
     }
 
@@ -186,6 +197,8 @@ impl ConsoleConfig {
             nfs_public_host: self.nfs_public_host.clone(),
             nfs_public_port: self.nfs_public_port,
             registry_endpoint: self.registry_endpoint.clone(),
+            rdb_endpoint: self.rdb_endpoint.clone(),
+            rdb_region: self.rdb_region.clone(),
             autopilot_url: self.autopilot_url.clone(),
         }
     }
@@ -198,6 +211,8 @@ impl ConsoleConfig {
         self.nfs_public_host = endpoints.nfs_public_host;
         self.nfs_public_port = endpoints.nfs_public_port;
         self.registry_endpoint = endpoints.registry_endpoint;
+        self.rdb_endpoint = endpoints.rdb_endpoint;
+        self.rdb_region = endpoints.rdb_region;
         self.autopilot_url = endpoints.autopilot_url;
         self
     }
@@ -259,6 +274,9 @@ impl ConsoleConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if self.function_region.is_empty() || self.function_region.len() > 64 {
+            return Err(Error::InvalidArgument("invalid Lambda region".into()));
+        }
         let _ = self.build_auth_config()?;
         self.origin_view().check_edge_origin(
             self.bind,
@@ -274,4 +292,8 @@ impl ConsoleConfig {
         self.base().validate(&BaseSpec::CONSOLE)?;
         validate_autopilot_settings(self.autopilot_url.as_deref())
     }
+}
+
+pub(crate) fn default_function_region() -> String {
+    "us-east-1".to_owned()
 }

@@ -66,9 +66,37 @@ Keep `secrets/` at mode `0700`. Give `secrets/admin-password` mode `0444` (or `c
 
 `init-controller` atomically writes `ca.crt`, `tls.crt`, `tls.key`, and `ca-seed.json` (`0600`) into `/var/lib/gamja/controller/pki` inside `controller-state` and prints the `ca_sha256_pin`.
 
-## 3. Start Controller and Issue Join Tokens
+## 3. Start the Stack (`gamja up`)
 
-The default profile starts `gamja-controller`, `gamja-agent`, `gamja-console-user`, `gamja-console-admin`, `gamja-gw-s3`, `gamja-edge-data`, and `gamja-edge-control`. Start `gamja-controller` first, issue one-time join tokens per role, save them to `.env`, and start the remaining services:
+`gamja up` wraps `compose.yaml` (and its `ha`, `direct`, and `autopilot` overlays), generates the state `.env` (`0600`) and bootstrap admin password, initializes storage and the controller CA on first boot, issues single-use 900-second join tokens per enabled role without printing them, waits until every service is healthy, and prints the console URLs, admin password file path, and S3 endpoint:
+
+```sh
+# Start the default profile (controller, agent, user/admin consoles, S3 gateway, data/control edge)
+gamja up
+
+# Inspect local stack health and endpoints
+gamja status
+
+# Optional profiles and extra protocol gateways
+gamja up --profile ha
+gamja up --profile direct
+gamja up --profile autopilot
+gamja up --with rdb,table,registry
+
+# Stop containers (preserves volumes and state .env)
+gamja down
+
+# Remove containers and volumes (keeps state .env unless --purge is also passed)
+gamja down --volumes
+gamja down --volumes --purge
+```
+
+- Running `gamja up` again on a healthy stack is a no-op; if a single service (such as `gamja-gw-s3`) was stopped, `gamja up` restarts only that service without re-issuing tokens for already-enrolled services.
+- State files default to `${XDG_STATE_HOME:-~/.local/state}/gamja/up` (override with `--dir <state-dir>`). `.env` is written with mode `0600` and listed in `<state-dir>/.gitignore` when the state directory is inside a git work tree. Join tokens are never printed to stdout, stderr, or logs.
+
+### Advanced: Manual Controller Start and Join Token Issuing
+
+The default profile starts `gamja-controller`, `gamja-agent`, `gamja-console-user`, `gamja-console-admin`, `gamja-gw-s3`, `gamja-edge-data`, and `gamja-edge-control`. To drive Docker Compose manually, start `gamja-controller` first, issue one-time join tokens per role, save them to `.env`, and start the remaining services:
 
 ```sh
 # 1) Start the controller and wait until healthy

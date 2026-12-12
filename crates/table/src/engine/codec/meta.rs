@@ -55,7 +55,7 @@ pub fn decode_vec_delta_into(raw: &[u8], expected_dim: usize, out: &mut Vec<f32>
                 ));
             }
             out.clear();
-            out.reserve(dim.saturating_sub(out.capacity()));
+            out.reserve(dim);
             let (chunks, _) = rest[4..].as_chunks::<4>();
             for c in chunks {
                 let v = f32::from_le_bytes(*c);
@@ -302,5 +302,44 @@ impl TableCounters {
             total_bytes: cur.read_u64_be()?,
             cdc_events_pending: cur.read_u64_be()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec_delta_reserves_before_decoding_the_first_value() {
+        let mut out = vec![0.0; 8];
+        let mut raw = encode_vec_delta_live(&[1.0; 9]).unwrap();
+        // Fail before any push can hide an undersized reservation.
+        raw[5..9].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(matches!(
+            decode_vec_delta_into(&raw, 9, &mut out),
+            Err(Error::Corruption(_))
+        ));
+        assert!(out.is_empty());
+        assert!(out.capacity() >= 9);
+    }
+
+    #[test]
+    fn vec_delta_reuses_exact_capacity_and_rejects_truncation_before_growth() {
+        let mut out = vec![0.0; 8];
+        let allocation = (out.as_ptr(), out.capacity());
+        let values = [1.0; 8];
+        let raw = encode_vec_delta_live(&values).unwrap();
+        assert!(decode_vec_delta_into(&raw, 8, &mut out).unwrap());
+        assert_eq!(out, values);
+        assert_eq!((out.as_ptr(), out.capacity()), allocation);
+
+        let mut truncated = encode_vec_delta_live(&[2.0; 9]).unwrap();
+        truncated.pop();
+        assert!(matches!(
+            decode_vec_delta_into(&truncated, 9, &mut out),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(out, values);
+        assert_eq!((out.as_ptr(), out.capacity()), allocation);
     }
 }

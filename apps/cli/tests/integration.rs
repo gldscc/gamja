@@ -6,6 +6,8 @@
 )]
 //! Slim `gamja` operator CLI & Full Multi-Process MSA E2E test binary.
 
+#[path = "integration/auto_index_e2e.rs"]
+mod auto_index_e2e;
 #[path = "integration/chaos_nemesis.rs"]
 mod chaos_nemesis;
 #[path = "integration/msa_e2e.rs"]
@@ -335,6 +337,7 @@ impl AutoRagRpcHandler for MockClusterRpc {
                             last_error: None,
                         },
                         dlq_entries: Vec::new(),
+                        dlq_next_cursor: None,
                     })
                 });
                 Ok(AutoRagRpcResp::Status(st))

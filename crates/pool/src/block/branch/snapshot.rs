@@ -39,22 +39,29 @@ fn collect_restore_sector_keys(
             Ok(())
         })?;
     }
-    // 2. Collect sectors written on `main` after the snapshot's base generation.
-    let mut hist_pfx = Vec::with_capacity(keys::HIST.len() + SCOPE_BYTES);
-    hist_pfx.extend_from_slice(keys::HIST);
-    hist_pfx.extend_from_slice(scope.key());
+    // 2. Collect sectors written on `main` after the snapshot's base generation via `\x82branch_hgen/`.
     let as_of_gen = overlay.as_of_generation();
-    crate::scan_prefix_paged(snap, &hist_pfx).visit(|k, _| {
-        let (uk, write_gen) = keys::decode_branch_hist_key(k)?;
-        if write_gen > as_of_gen
-            && uk.len() == SECTOR_KEY_BYTES
-            && uk.starts_with(scope.key())
-            && model::binary::read_u64_be(&uk[SCOPE_BYTES..])? < sector_limit
-        {
-            keys_set.insert(uk.to_vec());
+    let mut cursor: Option<Vec<u8>> = None;
+    loop {
+        let page = branch::changed_since(
+            snap,
+            Some(scope.key()),
+            as_of_gen,
+            cursor.as_deref(),
+            crate::SCAN_PAGE,
+        )?;
+        for entry in page.keys {
+            if entry.key.len() == SECTOR_KEY_BYTES
+                && model::binary::read_u64_be(&entry.key[SCOPE_BYTES..])? < sector_limit
+            {
+                keys_set.insert(entry.key);
+            }
         }
-        Ok(())
-    })?;
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next);
+    }
     Ok(keys_set)
 }
 
@@ -135,7 +142,7 @@ pub fn restore_volume_cow_branch(
     }
 
     let limits = store.limits();
-    let max_by_ops = limits.max_write_operations.saturating_sub(7) / 2;
+    let max_by_ops = limits.max_write_operations.saturating_sub(7) / 3;
     let max_by_bytes = limits.max_write_bytes / (SECTOR_KEY_BYTES * 2 + SECTOR_BYTES * 2 + 64);
     let batch_size = max_by_ops.min(max_by_bytes).clamp(1, 32);
 
@@ -161,13 +168,14 @@ pub fn restore_volume_cow_branch(
             ));
         }
         let pinned = branch_store.pin_cache().has_any_pins_snap(&snap)?;
+        let stamp_marker = pinned && branch::should_stamp_ready_marker(&snap)?;
         let main_last_gen = crate::branch::read_main_last_write_gen_snap(&snap)?;
         let write_gen = snap.generation().max(main_last_gen).saturating_add(1);
         let write_gen_bytes = write_gen.to_be_bytes();
         let ts_key = keys::branch_ts_key(now_ms, write_gen);
 
         let mut preimages: Vec<OwnedKvOp> = if pinned {
-            Vec::with_capacity(chunk.len())
+            Vec::with_capacity(chunk.len() * 2 + usize::from(stamp_marker))
         } else {
             Vec::new()
         };
@@ -175,14 +183,25 @@ pub fn restore_volume_cow_branch(
         let mut chunk_deleted = 0u64;
         for (sector_key, desired) in chunk {
             if pinned {
-                preimages.push(crate::branch::record_main_preimage_op(
-                    &snap, sector_key, write_gen,
+                let change = if desired.is_some() {
+                    keys::HistoryChangeKind::Put
+                } else {
+                    keys::HistoryChangeKind::Delete
+                };
+                preimages.extend(crate::branch::record_main_preimage_ops(
+                    &snap, sector_key, write_gen, change,
                 )?);
             }
             match desired {
                 Some(_) => chunk_restored = chunk_restored.saturating_add(1),
                 None => chunk_deleted = chunk_deleted.saturating_add(1),
             }
+        }
+        if stamp_marker {
+            preimages.push(OwnedKvOp::Put(
+                keys::HIST_GEN_MARKER.to_vec(),
+                keys::HIST_GEN_MARKER_VALUE.to_vec(),
+            ));
         }
         drop(snap);
 

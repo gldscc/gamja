@@ -2,6 +2,7 @@
 //! S3 protocol adapter. Storage state is accessed only through ObjectService.
 
 pub mod authentication;
+pub mod auto_index;
 pub mod bucket;
 pub mod kms;
 pub mod multipart;
@@ -15,6 +16,7 @@ pub use authentication::authenticate_in_process;
 pub use authentication::provider::{
     CredentialProvider, RequestCredential, S3AuthContext, S3LazyTagLoader, SigningCredential,
 };
+pub use auto_index::{AUTO_INDEX_QUERY_KEY, BucketAutoIndexPort};
 pub use kms::{GeneratedDataKey, SseKmsPort};
 pub use server::{
     Config, Gateway, HttpMiddleware, MemoryReserve, MiddlewareDecision, MiddlewareError,

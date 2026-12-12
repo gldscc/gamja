@@ -3,10 +3,15 @@
 //! A failed durable write leaves the index, counters and visibility timer exactly as before, so
 //! a retry with the same receipt re-attempts the durable operation.
 
-use super::super::{MsgState, NUM_CELLS, QueueRuntime, enqueue_ready_in_shard, wheel::TimerKind};
+use super::super::{
+    CellShard, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
+    codec::{MoveClaim, StoredMessageRecord},
+    enqueue_ready_in_shard,
+    wheel::TimerKind,
+};
 use crate::catalog::QueueRecord;
 use contracts::sqs::{SqsError, SqsErrorCode, SqsResult};
-use std::sync::atomic::Ordering;
+use std::{collections::HashSet, sync::atomic::Ordering};
 
 /// Guarded-commit attempts before a receipt operation gives up under concurrent record rewrites.
 const MAX_GUARDED_ATTEMPTS: usize = 8;
@@ -20,20 +25,79 @@ enum ReceiptCheck {
 }
 
 impl QueueRuntime {
+    pub(crate) fn has_active_move_claims(&self) -> bool {
+        self.move_claim_count.load(Ordering::SeqCst) > 0
+    }
+
+    pub(crate) fn move_claim_epoch(&self) -> u64 {
+        self.move_claim_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn finish_move_claims(&self, count: usize) {
+        if count > 0 {
+            self.move_claim_epoch.fetch_add(1, Ordering::SeqCst);
+            self.move_claim_count.fetch_sub(count, Ordering::SeqCst);
+        }
+    }
+
+    pub(crate) fn reset_move_claims(&self) {
+        self.move_claim_epoch.fetch_add(1, Ordering::SeqCst);
+        self.move_claim_count.store(0, Ordering::SeqCst);
+        self.waiters.notify_waiters();
+    }
+
     pub fn delete_message(&self, queue: &QueueRecord, receipt_handle: &str) -> SqsResult<()> {
+        self.delete_message_inner(queue, receipt_handle, false)
+            .map(|_| ())
+    }
+
+    pub(crate) fn complete_move_receipt(
+        &self,
+        queue: &QueueRecord,
+        receipt_handle: &str,
+    ) -> SqsResult<()> {
+        if self.delete_message_inner(queue, receipt_handle, true)? {
+            Ok(())
+        } else {
+            Err(not_inflight())
+        }
+    }
+
+    fn delete_message_inner(
+        &self,
+        queue: &QueueRecord,
+        receipt_handle: &str,
+        moving: bool,
+    ) -> SqsResult<bool> {
         let _write_guard = self.acquire_write_guard()?;
         let (cell, seq, receipt_gen) = self.decode_own_receipt(receipt_handle)?;
         let cell_idx = (cell as usize) % NUM_CELLS;
         let _op_guard = self.msg_ops.lock(cell_idx, seq);
         for _ in 0..MAX_GUARDED_ATTEMPTS {
-            match self.check_receipt(cell_idx, seq, receipt_gen, false)? {
-                ReceiptCheck::Absent => return Ok(()),
+            match self.check_receipt(cell_idx, seq, receipt_gen, moving.then_some(false))? {
+                ReceiptCheck::Absent => {
+                    // Active inflight messages stay resident; a missing index with a live durable
+                    // record means the message was already released/expired and spilled, so this
+                    // receipt handle is stale and must fail closed instead of reporting success.
+                    if self
+                        .durable
+                        .get_message_raw(&self.qhash, cell, seq)?
+                        .is_some()
+                    {
+                        return Err(if moving {
+                            not_inflight()
+                        } else {
+                            SqsError::receipt_invalid("The input receipt handle is invalid.")
+                        });
+                    }
+                    return Ok(false);
+                }
                 ReceiptCheck::Current => {}
             }
             let Some((stored, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)? else {
                 // Durable record already gone: reconcile the stale index, nothing to release.
                 self.forget_deleted(queue, cell_idx, seq, receipt_gen);
-                return Ok(());
+                return Ok(false);
             };
             if self
                 .durable
@@ -41,7 +105,7 @@ impl QueueRuntime {
             {
                 self.forget_deleted(queue, cell_idx, seq, receipt_gen);
                 self.durable.release_payload(&stored.payload);
-                return Ok(());
+                return Ok(true);
             }
         }
         Err(SqsError::internal(
@@ -54,6 +118,65 @@ impl QueueRuntime {
         queue: &QueueRecord,
         receipt_handle: &str,
         visibility_timeout: u32,
+    ) -> SqsResult<()> {
+        self.change_visibility_inner(queue, receipt_handle, visibility_timeout, false, false)
+    }
+
+    pub(crate) fn release_move_receipt(
+        &self,
+        queue: &QueueRecord,
+        receipt_handle: &str,
+        exact: bool,
+    ) -> SqsResult<()> {
+        let result = self.change_visibility_inner(queue, receipt_handle, 0, true, exact);
+        if result.is_err() {
+            self.restore_move_timer(receipt_handle);
+        }
+        result
+    }
+
+    /// Failed source writes must not leave a timerless move reservation indefinitely.
+    /// Restore the already persisted recovery deadline; no queue lock spans the handoff.
+    fn restore_move_timer(&self, receipt_handle: &str) {
+        let Ok(_write_guard) = self.acquire_write_guard() else {
+            return;
+        };
+        let Ok((cell, seq, receipt_gen)) = self.decode_own_receipt(receipt_handle) else {
+            return;
+        };
+        let cell_idx = usize::from(cell) % NUM_CELLS;
+        let _op = self.msg_ops.lock(cell_idx, seq);
+        let mut shard = self.cells[cell_idx].lock();
+        let Some(idx) = shard.msgs.get_mut(&seq) else {
+            return;
+        };
+        if idx.state != MsgState::Inflight
+            || idx.receipt_gen != receipt_gen
+            || idx.visibility_timer_id.is_some()
+        {
+            return;
+        }
+        if idx.move_claim == MoveClaim::Internal {
+            idx.move_claim = MoveClaim::ExternalExact;
+        }
+        idx.visibility_timer_id = Some(self.wheel.lock().schedule(
+            idx.visible_at_ms,
+            self.pk.clone(),
+            cell,
+            seq,
+            receipt_gen,
+            TimerKind::VisibilityExpire,
+        ));
+        self.wheel_wake.notify_one();
+    }
+
+    fn change_visibility_inner(
+        &self,
+        queue: &QueueRecord,
+        receipt_handle: &str,
+        visibility_timeout: u32,
+        move_claim: bool,
+        exact: bool,
     ) -> SqsResult<()> {
         let _write_guard = self.acquire_write_guard()?;
         if visibility_timeout > contracts::sqs::MAX_VISIBILITY_TIMEOUT_SECS {
@@ -69,7 +192,9 @@ impl QueueRuntime {
             .now_ms()
             .saturating_add(u64::from(visibility_timeout) * 1000);
         for _ in 0..MAX_GUARDED_ATTEMPTS {
-            if let ReceiptCheck::Absent = self.check_receipt(cell_idx, seq, receipt_gen, true)? {
+            if let ReceiptCheck::Absent =
+                self.check_receipt(cell_idx, seq, receipt_gen, Some(!move_claim))?
+            {
                 return Err(not_inflight());
             }
             let Some((mut stored, raw)) = self.durable.get_message_raw(&self.qhash, cell, seq)?
@@ -77,12 +202,25 @@ impl QueueRuntime {
                 return Err(not_inflight());
             };
             stored.visible_at_ms = new_deadline;
+            if visibility_timeout == 0 {
+                stored.move_claim = MoveClaim::None;
+                stored.receipt_gen = receipt_gen.saturating_add(1);
+            } else {
+                stored.receipt_gen = receipt_gen;
+            }
             if self
                 .durable
                 .update_message_if_eq(&self.qhash, &stored, &raw)?
             {
                 let receipt = (cell, seq, receipt_gen);
-                return self.publish_visibility(queue, receipt, visibility_timeout, new_deadline);
+                return self.publish_visibility(
+                    queue,
+                    receipt,
+                    visibility_timeout,
+                    new_deadline,
+                    move_claim,
+                    exact,
+                );
             }
         }
         Err(SqsError::internal(
@@ -106,19 +244,22 @@ impl QueueRuntime {
         cell_idx: usize,
         seq: u64,
         receipt_gen: u64,
-        require_inflight: bool,
+        require_timer: Option<bool>,
     ) -> SqsResult<ReceiptCheck> {
         let shard = self.cells[cell_idx].lock();
         let Some(idx) = shard.msgs.get(&seq) else {
             return Ok(ReceiptCheck::Absent);
         };
-        if require_inflight
-            && (idx.state != MsgState::Inflight || idx.visibility_timer_id.is_none())
-        {
+        if require_timer.is_some_and(|timer| {
+            idx.state != MsgState::Inflight || idx.visibility_timer_id.is_some() != timer
+        }) {
+            return Err(not_inflight());
+        }
+        if require_timer != Some(false) && idx.move_claim == MoveClaim::Internal {
             return Err(not_inflight());
         }
         if idx.receipt_gen != receipt_gen {
-            return Err(if require_inflight {
+            return Err(if require_timer.is_some() {
                 not_inflight()
             } else {
                 SqsError::receipt_invalid("The input receipt handle is invalid.")
@@ -136,43 +277,55 @@ impl QueueRuntime {
         seq: u64,
         receipt_gen: u64,
     ) {
-        let mut shard = self.cells[cell_idx].lock();
-        if shard
-            .msgs
-            .get(&seq)
-            .is_none_or(|idx| idx.receipt_gen != receipt_gen)
-        {
-            return;
-        }
-        let Some(idx) = shard.msgs.remove(&seq) else {
-            return;
-        };
-        match idx.state {
-            MsgState::Ready => {
-                self.ready_count.fetch_sub(1, Ordering::Relaxed);
+        let mut notify_waiters = false;
+        let was_claim = {
+            let mut shard = self.cells[cell_idx].lock();
+            if shard
+                .msgs
+                .get(&seq)
+                .is_none_or(|idx| idx.receipt_gen != receipt_gen)
+            {
+                return;
             }
-            MsgState::Inflight => {
-                self.inflight_count.fetch_sub(1, Ordering::Relaxed);
-                if queue.fifo
-                    && let Some(ref g) = idx.group_id
-                    && let Some(lane) = shard.fifo_groups.get_mut(g)
-                {
-                    lane.inflight_count = lane.inflight_count.saturating_sub(1);
-                    if lane.inflight_count == 0
-                        && (!lane.ready.is_empty()
-                            || shard.spill_cursor_seq.is_some()
-                            || shard.delayed_retry_seq.is_some())
+            let Some(idx) = shard.msgs.remove(&seq) else {
+                return;
+            };
+            let was_claim = idx.move_claim != MoveClaim::None;
+            match idx.state {
+                MsgState::Ready => {
+                    self.ready_count.fetch_sub(1, Ordering::Relaxed);
+                }
+                MsgState::Inflight => {
+                    self.inflight_count.fetch_sub(1, Ordering::Relaxed);
+                    if queue.fifo
+                        && let Some(ref g) = idx.group_id
+                        && let Some(lane) = shard.fifo_groups.get_mut(g)
                     {
-                        self.waiters.notify_waiters();
+                        lane.inflight_count = lane.inflight_count.saturating_sub(1);
+                        if lane.inflight_count == 0
+                            && (!lane.ready.is_empty()
+                                || shard.spill_cursor_seq.is_some()
+                                || shard.delayed_retry_seq.is_some())
+                        {
+                            notify_waiters = true;
+                        }
                     }
                 }
+                MsgState::Delayed => {
+                    self.delayed_count.fetch_sub(1, Ordering::Relaxed);
+                }
             }
-            MsgState::Delayed => {
-                self.delayed_count.fetch_sub(1, Ordering::Relaxed);
+            if let Some(tid) = idx.visibility_timer_id {
+                self.wheel.lock().cancel(tid);
             }
+            was_claim
+        };
+        if was_claim {
+            self.finish_move_claims(1);
+            notify_waiters = true;
         }
-        if let Some(tid) = idx.visibility_timer_id {
-            self.wheel.lock().cancel(tid);
+        if notify_waiters {
+            self.waiters.notify_waiters();
         }
     }
 
@@ -184,14 +337,17 @@ impl QueueRuntime {
         (cell, seq, receipt_gen): (u16, u64, u64),
         visibility_timeout: u32,
         new_deadline: u64,
+        move_claim: bool,
+        exact: bool,
     ) -> SqsResult<()> {
         let mut shard = self.cells[(cell as usize) % NUM_CELLS].lock();
+        let non_inflight = shard.non_inflight_count();
         let Some(idx) = shard.msgs.get_mut(&seq) else {
             return Err(not_inflight());
         };
         if idx.state != MsgState::Inflight
             || idx.receipt_gen != receipt_gen
-            || idx.visibility_timer_id.is_none()
+            || idx.visibility_timer_id.is_some() == move_claim
         {
             // The prior visibility timeout already expired while the update was committing.
             return Err(not_inflight());
@@ -215,6 +371,9 @@ impl QueueRuntime {
             self.wheel_wake.notify_one();
             return Ok(());
         }
+        let prev_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None);
+        let spill = (exact || prev_claim == MoveClaim::ExternalExact)
+            && non_inflight >= self.max_resident_per_cell;
         idx.state = MsgState::Ready;
         idx.receipt_gen = idx.receipt_gen.saturating_add(1);
         let group_id = idx.group_id.clone();
@@ -224,13 +383,21 @@ impl QueueRuntime {
         {
             lane.inflight_count = lane.inflight_count.saturating_sub(1);
         }
-        enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
+        if spill {
+            shard.msgs.remove(&seq);
+            shard.record_spill(seq);
+        } else {
+            enqueue_ready_in_shard(&mut shard, queue.fifo, seq, group_id.as_deref());
+        }
         if let Some(tid) = old_timer {
             self.wheel.lock().cancel(tid);
         }
         drop(shard);
         self.inflight_count.fetch_sub(1, Ordering::Relaxed);
         self.ready_count.fetch_add(1, Ordering::Relaxed);
+        if prev_claim != MoveClaim::None {
+            self.finish_move_claims(1);
+        }
         self.waiters.notify_waiters();
         Ok(())
     }
@@ -270,4 +437,126 @@ fn decode_receipt_handle(handle: &str) -> SqsResult<(String, u16, u64, u64)> {
         .parse::<u64>()
         .map_err(|_| SqsError::receipt_invalid("The input receipt handle is invalid."))?;
     Ok((pk, cell, seq, receipt_gen))
+}
+
+// Exact Standard selection shares the normal receive commit path. Inserting only the
+// claimed spilled record as Inflight avoids loading or rotating unrelated ready entries.
+pub(super) fn pop_exact_standard(
+    shard: &mut CellShard,
+    stored: &StoredMessageRecord,
+    move_claim: MoveClaim,
+) -> Vec<(u64, u64, Option<String>)> {
+    if let Some(idx) = shard.msgs.get_mut(&stored.seq) {
+        if idx.state != MsgState::Ready {
+            return Vec::new();
+        }
+        idx.state = MsgState::Inflight;
+        idx.move_claim = move_claim;
+        let receipt_gen = idx.receipt_gen;
+        shard.standard_ready.retain(|seq| *seq != stored.seq);
+        return vec![(stored.seq, receipt_gen, None)];
+    }
+    let receipt_gen = stored.recovered_ready_gen();
+    shard.msgs.insert(
+        stored.seq,
+        MsgIndex {
+            state: MsgState::Inflight,
+            group_id: None,
+            receipt_gen,
+            visibility_timer_id: None,
+            visible_at_ms: stored.visible_at_ms,
+            move_claim,
+        },
+    );
+    vec![(stored.seq, receipt_gen, None)]
+}
+
+/// Exact cursor claims may target spilled rows even with a full resident working set.
+/// A failed claim must return to spill, not accumulate extra Ready index entries.
+pub(super) fn spill_failed_exact(shard: &mut CellShard, seq: u64, cap: usize) -> (bool, bool) {
+    if shard.non_inflight_count() < cap
+        || shard
+            .msgs
+            .get(&seq)
+            .is_none_or(|idx| idx.state != MsgState::Inflight)
+    {
+        return (false, false);
+    }
+    let was_claim = shard
+        .msgs
+        .remove(&seq)
+        .is_some_and(|idx| idx.move_claim != MoveClaim::None);
+    shard.record_spill(seq);
+    (true, was_claim)
+}
+
+pub(super) fn pop_from_shard(
+    shard: &mut CellShard,
+    fifo: bool,
+    max: usize,
+    move_claim: MoveClaim,
+) -> Vec<(u64, u64, Option<String>)> {
+    let mut out = Vec::with_capacity(max);
+    if !fifo {
+        while out.len() < max {
+            let Some(seq) = shard.standard_ready.pop_front() else {
+                break;
+            };
+            if let Some(idx) = shard.msgs.get_mut(&seq)
+                && idx.state == MsgState::Ready
+            {
+                idx.state = MsgState::Inflight;
+                idx.move_claim = move_claim;
+                out.push((seq, idx.receipt_gen, idx.group_id.clone()));
+            }
+        }
+        return out;
+    }
+
+    // FIFO: round-robin across eligible (non-inflight) MessageGroupIds, allowing multiple messages
+    // from an eligible group within the same ReceiveMessage batch while blocking concurrent receivers.
+    let mut batch_groups: HashSet<String> = HashSet::new();
+    let mut idle_rotations = 0usize;
+    while out.len() < max {
+        let group_count = shard.fifo_group_order.len();
+        if group_count == 0 || idle_rotations >= group_count {
+            break;
+        }
+        let Some(g) = shard.fifo_group_order.pop_front() else {
+            break;
+        };
+        let mut popped_any = false;
+        let mut keep_group = true;
+        if let Some(lane) = shard.fifo_groups.get_mut(&g) {
+            let eligible = lane.inflight_count == 0 || batch_groups.contains(&g);
+            if eligible
+                && let Some(seq) = lane.ready.pop_front()
+                && let Some(idx) = shard.msgs.get_mut(&seq)
+                && idx.state == MsgState::Ready
+            {
+                idx.state = MsgState::Inflight;
+                idx.move_claim = move_claim;
+                lane.inflight_count += 1;
+                batch_groups.insert(g.clone());
+                out.push((seq, idx.receipt_gen, Some(g.clone())));
+                popped_any = true;
+            }
+            if lane.ready.is_empty() && lane.inflight_count == 0 {
+                keep_group = false;
+            }
+        } else {
+            keep_group = false;
+        }
+        if keep_group {
+            shard.fifo_group_order.push_back(g);
+        } else {
+            shard.fifo_groups.remove(&g);
+        }
+        if popped_any {
+            idle_rotations = 0;
+        } else {
+            idle_rotations += 1;
+        }
+    }
+    out
 }

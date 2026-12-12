@@ -2,6 +2,7 @@
 //! with an explicit O(1) bounded on-demand CLOCK cache for table schemas and directories.
 
 use crate::{
+    branch::BranchSchemaCache,
     coordinator_2pc::PartitionExecutor,
     error::{DynamoError, DynamoErrorMapper},
     mapper::TableControlPlane,
@@ -10,8 +11,8 @@ use crate::{
 };
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, PartitionDirectoryPort, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableDdlPort, TableId, TableName, TablePort, TableScanPort,
-    TableSchema, VectorSearchPort,
+    PartitionId, PartitionRange, StreamConsumerPort, TableDdlPort, TableId, TableName, TablePort,
+    TableScanPort, TableSchema, VectorSearchPort,
 };
 use model::Error;
 use std::sync::Arc;
@@ -33,6 +34,8 @@ pub struct LiveTableBackend {
     controller: Option<ControllerClient>,
     pooled: PooledTableClient,
     schema_refresh: SchemaRefreshCoalescer,
+    pub(crate) branch_schemas: BranchSchemaCache,
+    region: String,
 }
 
 impl LiveTableBackend {
@@ -40,6 +43,7 @@ impl LiveTableBackend {
         pool: AgentPool,
         controller: Option<ControllerClient>,
         cache_capacity: usize,
+        region: String,
     ) -> Self {
         let cap = cache_capacity.max(1);
         let pooled = match &controller {
@@ -51,6 +55,8 @@ impl LiveTableBackend {
             pool,
             controller,
             pooled,
+            region,
+            branch_schemas: BranchSchemaCache::new(cap.min(DEFAULT_LRU_CAP)),
             schema_refresh: SchemaRefreshCoalescer::new(
                 cap.min(DEFAULT_LRU_CAP),
                 SCHEMA_MISMATCH_REFRESH_COOLDOWN,
@@ -98,6 +104,44 @@ impl LiveTableBackend {
 }
 
 impl TableControlPlane for LiveTableBackend {
+    fn region(&self) -> &str {
+        &self.region
+    }
+
+    fn update_table_schema(
+        &self,
+        table_name: &str,
+        update: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        let existing = self.describe_table(table_name)?;
+        let reply = if let Some(ctrl) = &self.controller {
+            ctrl.update_table_schema(&transport::control::UpdateTableSchemaRequest {
+                table_id: existing.schema.id,
+                expected_schema_version: existing.schema.schema_version,
+                update: update.clone(),
+            })
+            .map_err(DynamoErrorMapper::from_model_error)?
+        } else {
+            let client = self
+                .pool
+                .table_client()
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            let schema = client
+                .update_table_schema(existing.schema.id, existing.schema.schema_version, update)
+                .map_err(DynamoErrorMapper::from_model_error)?;
+            DescribeTableReply {
+                schema,
+                directory: existing.directory,
+            }
+        };
+        self.schema_refresh.invalidate(&reply.schema.name);
+        self.pooled.invalidate_schema_by_name(&reply.schema.name);
+        self.pooled.invalidate_table(reply.schema.id);
+        let _ = self.pooled.put_cached_schema(reply.schema.clone());
+        let _ = self.pooled.put_cached_directory(reply.directory.clone());
+        Ok(reply)
+    }
+
     fn create_table(
         &self,
         req: &CreateTableRequest,
@@ -278,7 +322,33 @@ impl PartitionExecutor for LiveTableBackend {
         let parsed =
             TableName::parse(table_name).map_err(|e| DynamoError::validation(e.to_string()))?;
         let schema = if let Some(cached) = self.pooled.cached_schema_by_name(parsed.as_str()) {
-            cached
+            if cached.vector_indexes.is_empty()
+                && cached.sparse_indexes.is_empty()
+                && cached.multi_vector_indexes.is_empty()
+            {
+                cached
+            } else {
+                // A retired index remains readable during the drain. Resolve the live name
+                // without consulting the cache before the request can pin its schema.
+                let fresh = if let Some(ctrl) = &self.controller {
+                    ctrl.describe_table(&DescribeTableRequest::by_name(parsed.as_str()))
+                        .map(|reply| {
+                            let _ = self.pooled.ensure_directory_topology(&reply.directory);
+                            let _ = self.pooled.put_cached_directory(reply.directory);
+                            reply.schema
+                        })
+                } else {
+                    self.pool
+                        .table_client()
+                        .and_then(|client| client.get_table_schema_by_name(&parsed))
+                }
+                .map_err(DynamoErrorMapper::from_model_error)?;
+                let fresh = Arc::new(fresh);
+                self.pooled
+                    .put_cached_schema_arc(Arc::clone(&fresh))
+                    .map_err(DynamoErrorMapper::from_model_error)?;
+                fresh
+            }
         } else {
             match self.schema_refresh.coalesce_miss(parsed.as_str(), || {
                 self.pooled
@@ -375,6 +445,18 @@ impl PartitionExecutor for LiveTableBackend {
         Ok(Arc::new(self.pooled.clone()))
     }
 
+    fn stream_port_for_partition(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> std::result::Result<Arc<dyn StreamConsumerPort>, DynamoError> {
+        let client = self
+            .pooled
+            .table_client_for_partition(table_id, partition_id)
+            .map_err(DynamoErrorMapper::from_model_error)?;
+        Ok(client)
+    }
+
     fn branch_port(&self) -> Option<&dyn crate::branch::TableBranchPort> {
         Some(self)
     }
@@ -390,9 +472,6 @@ impl PartitionExecutor for LiveTableBackend {
         &self,
         table_name: &str,
     ) -> std::result::Result<Option<Arc<TableSchema>>, DynamoError> {
-        if self.controller.is_none() {
-            return Ok(None);
-        }
         let Ok(name_key) = TableName::parse(table_name) else {
             return Ok(None);
         };
@@ -455,14 +534,18 @@ impl VectorGatewayBackend for LiveTableBackend {
 }
 
 #[cfg(test)]
+#[path = "gateway_backend_branch_tests.rs"]
+mod branch_schema_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::test_support::{TestTablePort, impl_table_port, make_schema, split_dir};
     use contracts::table::{
-        AckCdcReq, PollCdcReq, PollCdcResp, StreamConsumerPort, TableIdCatalog, TableSpec,
-        VectorQueryReq, VectorQueryResp,
+        PollCdcReq, PollCdcResp, StreamConsumerPort, TableIdCatalog, TableSpec, VectorQueryReq,
+        VectorQueryResp,
     };
-    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
     use transport::{
         AgentEndpoint, AgentPoolConfig, MultiplexServices, ServerConfig, TableServices,
         start_multiplex_tls,
@@ -496,18 +579,25 @@ mod tests {
         (mat.cert_pem.into_bytes(), sc, sk, cc, ck)
     }
 
-    struct SchemaProbePort {
-        next_id: AtomicU64,
-        by_id_calls: AtomicUsize,
-        by_name_calls: AtomicUsize,
+    pub(super) struct SchemaProbePort {
+        pub(super) next_id: AtomicU64,
+        pub(super) by_id_calls: AtomicUsize,
+        pub(super) by_name_calls: AtomicUsize,
+        pub(super) vector_dimension: AtomicU16,
+        pub(super) last_vector_query: AtomicU64,
     }
 
     impl TestTablePort for SchemaProbePort {}
     impl_table_port!(SchemaProbePort);
 
     impl VectorSearchPort for SchemaProbePort {
-        fn vector_query(&self, _: &VectorQueryReq) -> model::Result<VectorQueryResp> {
-            Err(Error::NotFound)
+        fn vector_query(&self, req: &VectorQueryReq) -> model::Result<VectorQueryResp> {
+            self.last_vector_query
+                .store(req.table_id.get(), Ordering::Release);
+            Ok(VectorQueryResp {
+                hits: Vec::new(),
+                probed_lists: 0,
+            })
         }
         fn compact_vectors(&self, _: &CompactVectorsReq) -> model::Result<CompactVectorsResp> {
             Err(Error::NotFound)
@@ -517,9 +607,6 @@ mod tests {
     impl StreamConsumerPort for SchemaProbePort {
         fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
             Err(Error::NotFound)
-        }
-        fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-            Ok(())
         }
     }
 
@@ -531,7 +618,20 @@ mod tests {
         fn get_table_schema_by_name(&self, name: &TableName) -> model::Result<TableSchema> {
             self.by_name_calls.fetch_add(1, Ordering::AcqRel);
             let id = self.next_id.load(Ordering::Acquire);
-            Ok(make_schema(id, name.as_str(), false, 10, 10))
+            let mut schema = make_schema(id, name.as_str(), false, 10, 10);
+            let dimension = self.vector_dimension.load(Ordering::Acquire);
+            if dimension > 0 {
+                use contracts::table::{DistanceMetric, QuantizationKind, VectorIndexSpec};
+                schema.vector_indexes.push(VectorIndexSpec {
+                    name: "emb".into(),
+                    vector_attr: "vec".into(),
+                    dimension,
+                    metric: DistanceMetric::Cosine,
+                    quantization: QuantizationKind::Float32,
+                    nlist: 4,
+                });
+            }
+            Ok(schema)
         }
         fn get_directory(&self, id: TableId) -> model::Result<PartitionDirectorySnapshot> {
             Ok(split_dir(id, 1, &[]))
@@ -541,20 +641,23 @@ mod tests {
         }
     }
 
-    #[test]
-    fn live_backend_delegates_schema_cache_to_pooled_table_client_and_invalidates_cleanly() {
-        let port = Arc::new(SchemaProbePort {
-            next_id: AtomicU64::new(11),
-            by_id_calls: AtomicUsize::new(0),
-            by_name_calls: AtomicUsize::new(0),
-        });
+    fn live_probe_backend(
+        port: &Arc<SchemaProbePort>,
+    ) -> (LiveTableBackend, transport::ServerHandle) {
+        live_probe_backend_with_services(port, MultiplexServices::default())
+    }
+
+    pub(super) fn live_probe_backend_with_services(
+        port: &Arc<SchemaProbePort>,
+        services: MultiplexServices,
+    ) -> (LiveTableBackend, transport::ServerHandle) {
         let (ca, sc, sk, cc, ck) = test_mtls_pems();
         let srv = start_multiplex_tls(
             ServerConfig::mtls(std::net::SocketAddr::from((
                 std::net::Ipv4Addr::LOCALHOST,
                 0,
             ))),
-            MultiplexServices::default().with_table(
+            services.with_table(
                 TableServices::from_ports(port.clone(), port.clone(), port.clone())
                     .with_directory(port.clone()),
             ),
@@ -568,7 +671,22 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8);
+        (
+            LiveTableBackend::with_cache_capacity(pool, None, 8, "us-east-1".into()),
+            srv,
+        )
+    }
+
+    #[test]
+    fn live_backend_delegates_schema_cache_to_pooled_table_client_and_invalidates_cleanly() {
+        let port = Arc::new(SchemaProbePort {
+            next_id: AtomicU64::new(11),
+            by_id_calls: AtomicUsize::new(0),
+            by_name_calls: AtomicUsize::new(0),
+            vector_dimension: AtomicU16::new(0),
+            last_vector_query: AtomicU64::new(0),
+        });
+        let (backend, srv) = live_probe_backend(&port);
         assert_eq!(backend.schema_cache_len(), 0);
 
         // Miss populates PooledTableClient cache; repeat by name and by id hit with 0 RPCs.
@@ -607,6 +725,37 @@ mod tests {
             (2, 0)
         );
 
+        srv.shutdown().unwrap();
+    }
+
+    #[test]
+    fn warm_gateway_vector_query_uses_the_current_generation() {
+        use crate::{admission::TableAdmissionController, vector::handle_target_query_vectors};
+
+        let port = Arc::new(SchemaProbePort {
+            next_id: AtomicU64::new(11),
+            by_id_calls: AtomicUsize::new(0),
+            by_name_calls: AtomicUsize::new(0),
+            vector_dimension: AtomicU16::new(2),
+            last_vector_query: AtomicU64::new(0),
+        });
+        let (backend, srv) = live_probe_backend(&port);
+        let body = serde_json::json!({
+            "TableName": "orders",
+            "IndexName": "emb",
+            "Vector": [1.0, 0.0],
+            "TopK": 5,
+            "IncludeItem": false
+        });
+        let admission = TableAdmissionController::new(16 * 1024 * 1024, 1000, 1000, 10).unwrap();
+        assert!(handle_target_query_vectors(&body, &backend, &backend, &admission).is_ok());
+        assert_eq!(port.last_vector_query.load(Ordering::Acquire), 11);
+
+        // Both generations accept a query with this dimension while the old one drains.
+        port.next_id.store(22, Ordering::Release);
+        assert!(handle_target_query_vectors(&body, &backend, &backend, &admission).is_ok());
+        assert_eq!(port.last_vector_query.load(Ordering::Acquire), 22);
+        assert_eq!(port.by_name_calls.load(Ordering::Acquire), 2);
         srv.shutdown().unwrap();
     }
 
@@ -680,9 +829,6 @@ mod tests {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
                 Err(Error::NotFound)
             }
-            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-                Ok(())
-            }
         }
 
         impl PartitionDirectoryPort for ClusterPort {
@@ -719,6 +865,17 @@ mod tests {
         }
 
         impl TableControlPlane for LocalControl {
+            fn region(&self) -> &str {
+                "us-east-1"
+            }
+            fn update_table_schema(
+                &self,
+                _: &str,
+                _: &contracts::table::TableSchemaUpdate,
+            ) -> Result<DescribeTableReply, DynamoError> {
+                Err(DynamoError::validation("unexpected test schema update"))
+            }
+
             fn create_table(
                 &self,
                 req: &CreateTableRequest,
@@ -819,20 +976,30 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = Arc::new(LiveTableBackend::with_cache_capacity(pool, None, 8));
+        let backend = Arc::new(LiveTableBackend::with_cache_capacity(
+            pool,
+            None,
+            8,
+            "us-east-1".into(),
+        ));
         let control = LocalControl {
             schemas: Arc::clone(&schemas),
             rows: Arc::clone(&rows),
             pooled: backend.pooled.clone(),
         };
         let cluster = RecreatingCluster {
-            backend: LiveTableBackend::with_cache_capacity(backend.pool.clone(), None, 8),
+            backend: LiveTableBackend::with_cache_capacity(
+                backend.pool.clone(),
+                None,
+                8,
+                "us-east-1".into(),
+            ),
             schemas: Arc::clone(&schemas),
             rows: Arc::clone(&rows),
             srv,
         };
         let coord = TransactCoordinator::new(Arc::clone(&backend) as Arc<dyn PartitionExecutor>);
-        let adm = TableAdmissionController::new(64, 64 * 1024 * 1024, 100, 100, 1).unwrap();
+        let adm = TableAdmissionController::new(64 * 1024 * 1024, 100, 100, 1).unwrap();
 
         // 1. Create table "orders" with pk: String and populate cache via PutItem + GetItem.
         dispatch_target(
@@ -1015,9 +1182,6 @@ mod tests {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
                 Err(Error::NotFound)
             }
-            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-                Ok(())
-            }
         }
 
         impl PartitionDirectoryPort for DirectDdlPort {
@@ -1055,6 +1219,17 @@ mod tests {
         }
 
         impl TableDdlPort for DirectDdlPort {
+            fn update_table_schema(
+                &self,
+                _: TableId,
+                _: u64,
+                _: &contracts::table::TableSchemaUpdate,
+            ) -> model::Result<TableSchema> {
+                Err(model::Error::InvalidArgument(
+                    "unexpected test schema update".into(),
+                ))
+            }
+
             fn create_table(&self, spec: &TableSpec) -> model::Result<TableSchema> {
                 let mut guard = self.schemas.write();
                 if guard.contains_key(&spec.name) {
@@ -1115,7 +1290,7 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8);
+        let backend = LiveTableBackend::with_cache_capacity(pool, None, 8, "us-east-1".into());
 
         // 1. CreateTable (alpha, beta) in DirectAgent mode (controller == None).
         let alpha = make_schema(101, "alpha", false, 5, 5);
@@ -1225,9 +1400,6 @@ mod tests {
         impl StreamConsumerPort for GroupScopedPort {
             fn poll_cdc(&self, _: &PollCdcReq) -> model::Result<PollCdcResp> {
                 Err(Error::NotFound)
-            }
-            fn ack_cdc(&self, _: &AckCdcReq) -> model::Result<()> {
-                Ok(())
             }
         }
 
@@ -1422,7 +1594,8 @@ mod tests {
             .unwrap();
         assert!(pool.group_endpoint(g2).is_err());
 
-        let backend = LiveTableBackend::with_cache_capacity(pool.clone(), Some(ctrl), 8);
+        let backend =
+            LiveTableBackend::with_cache_capacity(pool.clone(), Some(ctrl), 8, "us-east-1".into());
         let schema = make_schema(783, "split_tbl", false, 5, 5);
         backend
             .create_table(&CreateTableRequest {
@@ -1525,7 +1698,12 @@ mod tests {
             AgentPoolConfig::mtls(&ca, &cc, &ck).unwrap(),
         )
         .unwrap();
-        let backend = Arc::new(LiveTableBackend::with_cache_capacity(pool, Some(ctrl), 8));
+        let backend = Arc::new(LiveTableBackend::with_cache_capacity(
+            pool,
+            Some(ctrl),
+            8,
+            "us-east-1".into(),
+        ));
 
         // Warm cache with TableId(11) (call #1).
         assert_eq!(backend.resolve_schema("orders").unwrap().id, TableId(11));

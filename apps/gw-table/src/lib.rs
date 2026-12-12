@@ -12,6 +12,7 @@ mod gateway;
 mod leading_keys;
 mod mapper;
 mod schema_refresh;
+mod streams;
 mod vector;
 
 #[cfg(test)]
@@ -126,3 +127,6 @@ mod lib_runtime_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod readiness_tests;

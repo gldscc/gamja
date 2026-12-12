@@ -3,6 +3,7 @@
 //! Measures `crates/vector`, `crates/volume` + `crates/pool`, `crates/table`, and `crates/s3`
 //! in release mode with structured JSON and human-readable table output.
 
+mod branch_bench;
 mod s3_bench;
 mod storage;
 mod table_bench;
@@ -12,6 +13,8 @@ mod vector_kernels;
 use crate::{Result, metrics::Series, settings::Args};
 use serde::Serialize;
 use std::fs;
+
+pub(crate) use table_concurrent::build_kv_schema;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct BenchMetric {
@@ -100,6 +103,9 @@ pub fn run(args: &Args) -> Result<SuiteReport> {
     }
     if filter == "all" || filter == "s3" {
         benchmarks.extend(s3_bench::run(args)?);
+    }
+    if filter == "all" || filter == "branch" {
+        benchmarks.extend(branch_bench::run(args)?);
     }
 
     let errors = benchmarks.iter().map(|m| m.errors).sum();

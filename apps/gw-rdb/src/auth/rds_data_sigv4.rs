@@ -6,7 +6,10 @@ use auth::sigv4::{SigV4Error, SigV4ErrorKind, SigV4Request};
 use contracts::iam_actions::secretsmanager as sm_iam;
 use gateway_kit::{
     security::{FrontDoorTransport, SecuritySyncTracker},
-    sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput},
+    sigv4::{
+        GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput,
+        VerificationFreshness,
+    },
 };
 use std::{net::IpAddr, sync::Arc};
 use zeroize::Zeroizing;
@@ -22,6 +25,19 @@ pub struct RdsDataIdentity {
     pub principal: String,
     pub namespace: String,
     pub secret_creds: SecretLookupCreds,
+}
+
+/// Outcome of authenticating and authorizing an RDS Data API request when a caller needs the
+/// SigV4-verified `(principal, namespace)` on an IAM policy denial.
+pub enum RdsDataAuthzOutcome {
+    Allowed(RdsDataIdentity),
+    /// SigV4 signature verification succeeded, then IAM evaluation denied the operation and
+    /// recorded the denial.
+    Denied {
+        principal: String,
+        namespace: String,
+        error: DataApiError,
+    },
 }
 
 /// Thin RDS Data API SigV4 verifier & IAM Authorizer wrapper over [`GatewaySigV4Authorizer`].
@@ -73,54 +89,64 @@ impl RdsDataVerifier {
         secret_arn: Option<&str>,
         transport: FrontDoorTransport,
     ) -> Result<RdsDataIdentity, DataApiError> {
+        self.verify_and_authorize_with_freshness(
+            request,
+            action,
+            resource_arn,
+            secret_arn,
+            transport,
+            VerificationFreshness::CachedDataPlane,
+        )
+        .await
+    }
+
+    pub async fn verify_and_authorize_with_freshness(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        resource_arn: &str,
+        secret_arn: Option<&str>,
+        transport: FrontDoorTransport,
+        freshness: VerificationFreshness,
+    ) -> Result<RdsDataIdentity, DataApiError> {
+        match self
+            .verify_and_authorize_outcome(
+                request,
+                action,
+                resource_arn,
+                secret_arn,
+                transport,
+                freshness,
+            )
+            .await?
+        {
+            RdsDataAuthzOutcome::Allowed(id) => Ok(id),
+            RdsDataAuthzOutcome::Denied { error, .. } => Err(error),
+        }
+    }
+
+    /// Authenticate SigV4 credentials first, then use the same freshness for IAM evaluation.
+    /// The caller identity is available on authorization denial after successful authentication.
+    pub async fn verify_and_authorize_outcome(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        resource_arn: &str,
+        secret_arn: Option<&str>,
+        transport: FrontDoorTransport,
+        freshness: VerificationFreshness,
+    ) -> Result<RdsDataAuthzOutcome, DataApiError> {
         let now_secs = model::time::now_secs();
         let verified = self
             .inner
-            .verify_session_at(request, QuarantineMode::AlwaysBlock, now_secs)
-            .await
-            .map_err(map_gateway_error)?;
-
-        let request_id = model::log::current_request_id()
-            .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
-        self.inner
-            .authorize_session(
-                &verified,
-                SigV4AuthzInput {
-                    passed_to_service: None,
-                    source_arn: None,
-                    source_account: None,
-                    action: action.to_owned(),
-                    resource_arn: resource_arn.to_owned(),
-                    resource_policy_json: None,
-                    resource_policy_namespace: None,
-                    transport,
-                    deny_message: "caller policy denies requested RDS Data API operation",
-                    request_id,
-                },
+            .verify_session_at_with_freshness(
+                request,
+                QuarantineMode::AlwaysBlock,
+                now_secs,
+                freshness,
             )
             .await
             .map_err(map_gateway_error)?;
-
-        if let Some(sec_arn) = secret_arn {
-            self.inner
-                .authorize_session(
-                    &verified,
-                    SigV4AuthzInput {
-                        passed_to_service: None,
-                        source_arn: None,
-                        source_account: None,
-                        action: sm_iam::GET_SECRET_VALUE.to_owned(),
-                        resource_arn: sec_arn.to_owned(),
-                        resource_policy_json: None,
-                        resource_policy_namespace: None,
-                        transport,
-                        deny_message: "caller policy denies secretsmanager:GetSecretValue for secretArn",
-                        request_id,
-                    },
-                )
-                .await
-                .map_err(map_gateway_error)?;
-        }
 
         let namespace = verified.namespace().to_owned();
         let principal = verified
@@ -134,6 +160,70 @@ impl RdsDataVerifier {
             })
             .unwrap_or(verified.access_key.as_str())
             .to_owned();
+
+        let request_id = model::log::current_request_id()
+            .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
+        if let Err(err) = self
+            .inner
+            .authorize_session_with_freshness(
+                &verified,
+                SigV4AuthzInput {
+                    passed_to_service: None,
+                    source_arn: None,
+                    source_account: None,
+                    action: action.to_owned(),
+                    resource_arn: resource_arn.to_owned(),
+                    resource_policy_json: None,
+                    resource_policy_namespace: None,
+                    transport,
+                    deny_message: "caller policy denies requested RDS Data API operation",
+                    request_id,
+                },
+                freshness,
+            )
+            .await
+        {
+            return match err {
+                GatewaySigV4Error::AccessDenied(_) => Ok(RdsDataAuthzOutcome::Denied {
+                    principal,
+                    namespace,
+                    error: map_gateway_error(err),
+                }),
+                other => Err(map_gateway_error(other)),
+            };
+        }
+
+        if let Some(sec_arn) = secret_arn
+            && let Err(err) = self
+                .inner
+                .authorize_session_with_freshness(
+                    &verified,
+                    SigV4AuthzInput {
+                        passed_to_service: None,
+                        source_arn: None,
+                        source_account: None,
+                        action: sm_iam::GET_SECRET_VALUE.to_owned(),
+                        resource_arn: sec_arn.to_owned(),
+                        resource_policy_json: None,
+                        resource_policy_namespace: None,
+                        transport,
+                        deny_message: "caller policy denies secretsmanager:GetSecretValue for secretArn",
+                        request_id,
+                    },
+                    freshness,
+                )
+                .await
+        {
+            return match err {
+                GatewaySigV4Error::AccessDenied(_) => Ok(RdsDataAuthzOutcome::Denied {
+                    principal,
+                    namespace,
+                    error: map_gateway_error(err),
+                }),
+                other => Err(map_gateway_error(other)),
+            };
+        }
+
         let secret_creds = SecretLookupCreds {
             access_key: verified.access_key.clone(),
             secret_key: Zeroizing::new(
@@ -150,12 +240,12 @@ impl RdsDataVerifier {
                 .session_token
                 .map(|t| Zeroizing::new(t.to_owned())),
         };
-        Ok(RdsDataIdentity {
+        Ok(RdsDataAuthzOutcome::Allowed(RdsDataIdentity {
             access_key: verified.access_key,
             principal,
             namespace,
             secret_creds,
-        })
+        }))
     }
 }
 

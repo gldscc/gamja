@@ -10,8 +10,10 @@ pub use preauth::{PREAUTH_MAX_REQUEST_BYTES, PREAUTH_MIN_CONN_CHARGE};
 
 use crate::{
     auth::KvAuthVerifier,
+    executor::PlaneExecutors,
     tls::{RespTlsAcceptor, verified_edge_peer},
 };
+use gateway_kit::plane::PlaneIsolation;
 use kvstore::{KvEngine, PubSubBroker};
 use model::{Error, Result};
 use std::{
@@ -161,6 +163,13 @@ impl RespServerLimits {
     }
 }
 
+/// Configuration for the RESP listener and its connections.
+pub struct RespServerConfig {
+    pub cluster: String,
+    pub tls: RespTlsAcceptor,
+    pub limits: RespServerLimits,
+}
+
 /// Shared immutable state for the `:6379` RESP2/RESP3 TCP/TLS listener.
 pub struct RespServer {
     pub(crate) engine: Arc<KvEngine>,
@@ -169,6 +178,8 @@ pub struct RespServer {
     pub(crate) cluster: String,
     pub(crate) tls: RespTlsAcceptor,
     pub(crate) limits: RespServerLimits,
+    pub(crate) plane: Arc<PlaneIsolation>,
+    pub(crate) executors: Arc<PlaneExecutors>,
     next_client_id: AtomicU64,
 }
 
@@ -177,17 +188,19 @@ impl RespServer {
         engine: Arc<KvEngine>,
         pubsub: Arc<PubSubBroker>,
         auth: Arc<KvAuthVerifier>,
-        cluster: impl Into<String>,
-        tls: RespTlsAcceptor,
-        limits: RespServerLimits,
+        config: RespServerConfig,
+        plane: Arc<PlaneIsolation>,
+        executors: Arc<PlaneExecutors>,
     ) -> Arc<Self> {
         Arc::new(Self {
             engine,
             pubsub,
             auth,
-            cluster: cluster.into(),
-            tls,
-            limits,
+            cluster: config.cluster,
+            tls: config.tls,
+            limits: config.limits,
+            plane,
+            executors,
             next_client_id: AtomicU64::new(1),
         })
     }
@@ -198,6 +211,10 @@ impl RespServer {
 
     pub fn preauth_budget(&self) -> &Arc<PreAuthMemoryBudget> {
         &self.limits.preauth_memory_budget
+    }
+
+    pub fn plane(&self) -> &Arc<PlaneIsolation> {
+        &self.plane
     }
 
     fn allocate_client_id(&self) -> u64 {
@@ -255,10 +272,17 @@ pub async fn serve_resp(
         }
     }
 
-    let _ = tokio::time::timeout(drain_timeout, async {
+    if tokio::time::timeout(drain_timeout, async {
         while conns.join_next().await.is_some() {}
     })
-    .await;
+    .await
+    .is_err()
+    {
+        drop(conns);
+        return Err(Error::ResourceExhausted(
+            "RESP listener exceeded drain deadline".into(),
+        ));
+    }
     Ok(())
 }
 

@@ -1,4 +1,4 @@
-//! Wave 16B tests: demand-gated `/cdc/` emission, decoupled `gsi_ack_seq`/`stream_ack_seq` +
+//! Wave 16B tests: demand-gated `/cdc/` emission, mandatory cursor +
 //! 24h TTL reclaim with out-of-line CDC Slab release (16-5), and zero-copy partition-split
 //! `ScopedSlabPin` refcount parity + rollback on commit failure (16-6).
 
@@ -12,7 +12,7 @@ use bytes::Bytes;
 use contracts::{
     slab::{CompactReport, ContentId, ExtentPtr, SlabId, SlabLoc, SlabPort},
     table::{
-        AckCdcReq, AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
+        AttributeType, AttributeValue, BatchWriteOp, BatchWriteReq, BatchWriteTableOps,
         GlobalSecondaryIndex, Item, KeyAttribute, KeyCondition, KeySchema, LocalSecondaryIndex,
         PartitionId, PlatformService, PollCdcReq, Projection, QueryReq, ReturnValues,
         StreamConsumerPort, TableId, TableOwnership, TablePort, TableScanPort, TransactWriteAction,
@@ -361,7 +361,9 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
     assert_eq!(count_prefix(&snap2, &keys::cdc_prefix(plat_tid)?)?, 0);
     assert_eq!(engine.table_metrics(plat_tid)?.cdc_events_pending, 0);
     assert_eq!(
-        GsiApplier::new(&engine).apply_local_gsi_batch(plat_tid, 32)?,
+        GsiApplier::new(&engine)
+            .apply_local_gsi_batch(plat_tid, 32)?
+            .applied,
         0
     );
     let q = engine.query(&QueryReq {
@@ -387,7 +389,7 @@ fn wave16b_zero_cdc_on_non_gsi_user_and_platform_tables_including_sync_gsi() -> 
 }
 
 #[test]
-fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result<()> {
+fn wave16b_gsi_cursor_and_time_retention_slab_reclaim() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let store = open_store(&dir.path().join("cdc-dual-wm.img"));
     let shard_tx = open_cluster_block_transport(dir.path(), "slabs-wm")?;
@@ -410,9 +412,13 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
         },
         projection: Projection::KeysOnly,
     });
+    schema.stream_specification = Some(contracts::table::StreamSpecification {
+        enabled: true,
+        view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+        label_ms: 1,
+    });
     engine.create_table(&schema)?;
-    engine.set_cdc_stream_enabled(tid, true)?;
-    assert!(engine.is_cdc_stream_enabled(tid)?);
+    assert!(engine.get_table_schema(tid)?.stream_enabled());
 
     // Phase 1: Write 3 large (> 4 KiB) items so /cdc/ records spill out-of-line to SlabPort.
     for i in 1..=3i64 {
@@ -436,10 +442,10 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
         "expected both primary rows and out-of-line CDC records to hold Slab refs, got {refs_with_rows_and_cdc}"
     );
 
-    // GsiApplier materializes GSIs and advances gsi_ack_seq=3 WITHOUT starving external stream!
+    // GsiApplier materializes GSIs and advances its cursor WITHOUT starving external stream!
     let applier = GsiApplier::new(&engine);
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 3);
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 0);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 3);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 0);
     assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 3);
     let polled = engine.poll_cdc(&PollCdcReq {
         table_id: tid,
@@ -450,22 +456,19 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
     assert_eq!(polled.records.len(), 3);
     assert_eq!(polled.high_watermark, 3);
 
-    // External stream consumer acks up to 3 -> deletes /cdc/1..=3 and releases out-of-line CDC Slab ptrs!
-    engine.ack_cdc(&AckCdcReq {
-        table_id: tid,
-        partition_id: PartitionId(1),
-        up_to_sequence: 3,
-    })?;
-    let snap = store.snapshot()?;
-    assert_eq!(count_prefix(&snap, &keys::cdc_prefix(tid)?)?, 0);
-    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
+    // The cursor passing an event cannot delete it before its exact retention boundary.
+    clock_ms.fetch_add(CDC_STREAM_RETENTION_MS - 1, Ordering::Relaxed);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 0);
     assert_eq!(
-        spy.total_live_refs(),
-        3,
-        "only the 3 primary row Slab extents should remain live after CDC reclaim"
+        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
+        3
     );
+    clock_ms.fetch_add(1, Ordering::Relaxed);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 2)?, 2);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 2)?, 1);
+    assert_eq!(spy.total_live_refs(), 3);
 
-    // Phase 2: External stream acks BEFORE GsiApplier -> records stay until GsiApplier applies!
+    // An expired but unprojected record must stay; disablement does not change this.
     put(
         &engine,
         tid,
@@ -476,18 +479,34 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
             ("payload".into(), AttributeValue::B(vec![0xB4; 10 * 1024])),
         ]),
     )?;
-    engine.ack_cdc(&AckCdcReq {
-        table_id: tid,
-        partition_id: PartitionId(1),
-        up_to_sequence: 4,
-    })?;
-    // Still 1 /cdc/ record retained because gsi_ack_seq == 3 < 4.
+    engine.update_table_schema(
+        tid,
+        0,
+        &contracts::table::TableSchemaUpdate::SetStreamSpecification(
+            contracts::table::StreamSpecification {
+                enabled: false,
+                view_type: None,
+                label_ms: 0,
+            },
+        ),
+    )?;
+    assert!(!engine.get_table_schema(tid)?.stream_enabled());
     assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
+        engine
+            .poll_cdc(&PollCdcReq {
+                table_id: tid,
+                partition_id: PartitionId(1),
+                after_sequence: 3,
+                limit: 4
+            })?
+            .records
+            .len(),
         1
     );
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 1);
-    // Now both watermarks >= 4 -> immediately reclaimed!
+    clock_ms.fetch_add(CDC_STREAM_RETENTION_MS, Ordering::Relaxed);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 0);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?.applied, 1);
+    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 1);
     assert_eq!(
         count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
         0
@@ -495,41 +514,12 @@ fn wave16b_decoupled_gsi_and_stream_watermarks_plus_ttl_slab_reclaim() -> Result
     assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
     assert_eq!(spy.total_live_refs(), 4);
 
-    // Phase 3: 24-hour bounded stream retention TTL reclaim when external reader never acks!
-    put(
-        &engine,
-        tid,
-        BTreeMap::from([
-            ("pk".into(), AttributeValue::S("o5".into())),
-            ("sk".into(), AttributeValue::N("5".into())),
-            ("tag".into(), AttributeValue::S("open".into())),
-            ("payload".into(), AttributeValue::B(vec![0xB5; 10 * 1024])),
-        ]),
-    )?;
-    assert_eq!(applier.apply_local_gsi_batch(tid, 32)?, 1);
-    assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
-        1
-    );
-    // Before 24h expiry: reclaim_expired_cdc must keep the live stream record.
-    clock_ms.fetch_add(CDC_STREAM_RETENTION_MS - 1_000, Ordering::Relaxed);
-    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 0);
-    assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
-        1
-    );
-    // Past 24h expiry: reclaim_expired_cdc reclaims /cdc/5 and releases its out-of-line Slab extent!
-    clock_ms.fetch_add(2_000, Ordering::Relaxed);
-    assert_eq!(applier.reclaim_expired_cdc(tid, 32)?, 1);
-    assert_eq!(
-        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
-        0
-    );
-    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
-    assert_eq!(spy.total_live_refs(), 5);
-
     // Delete table -> exact 0 leaked Slab refcounts across the entire table!
     engine.delete_table(tid)?;
+    assert_eq!(
+        count_prefix(&store.snapshot()?, &keys::table_prefix(tid)?)?,
+        0
+    );
     assert_eq!(spy.total_live_refs(), 0);
     Ok(())
 }
@@ -717,7 +707,7 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
         Arc::clone(&dst2_spy) as Arc<dyn SlabPort>,
     );
     // Create table + fence first, then inject commit failure for the row import tx!
-    dst2.create_table(&schema)?;
+    dst2.create_table(src.get_table_schema(tid)?.as_ref())?;
     let table_prefix = keys::table_prefix(tid)?;
     let keys_before = count_prefix(&dst2.store().snapshot()?, &table_prefix)?;
     fail_bridge.fail_commits.store(true, Ordering::SeqCst);
@@ -765,5 +755,342 @@ fn wave16b_split_secondary_indexes_zero_double_pin_and_commit_failure_rollback()
         "deleting split destination table must leave 0 leaked Slab refcounts"
     );
 
+    Ok(())
+}
+
+#[test]
+fn wave16b_nonmonotonic_cdc_clock_regression_reclaims_expired_tail_behind_live_head() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("cdc-nonmono.img"));
+    let shard_tx = open_cluster_block_transport(dir.path(), "slabs-nonmono")?;
+    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
+    let base_ms = 1_700_000_000_000u64;
+    let clock_ms = Arc::new(AtomicU64::new(base_ms + 60_000));
+    let clock_ref = Arc::clone(&clock_ms);
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
+
+    let tid = TableId(1605);
+    let mut schema = simple_schema(tid, "orders-nonmono-clock", "pk", true);
+    schema.gsis.push(GlobalSecondaryIndex {
+        name: "by_tag".into(),
+        key_schema: KeySchema {
+            partition_key: KeyAttribute {
+                name: "tag".into(),
+                kind: AttributeType::String,
+            },
+            sort_key: None,
+        },
+        projection: Projection::KeysOnly,
+    });
+    schema.stream_specification = Some(contracts::table::StreamSpecification {
+        enabled: true,
+        view_type: Some(contracts::table::StreamViewType::NewAndOldImages),
+        label_ms: 1,
+    });
+    engine.create_table(&schema)?;
+
+    let write_large = |pk: &str, sk: i64, fill: u8| -> Result<()> {
+        put(
+            &engine,
+            tid,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S(pk.into())),
+                ("sk".into(), AttributeValue::N(sk.to_string())),
+                ("tag".into(), AttributeValue::S("skew".into())),
+                ("payload".into(), AttributeValue::B(vec![fill; 10 * 1024])),
+            ]),
+        )
+    };
+
+    // Seq 1 is stamped 60s ahead (e.g. clock jump or failover from a fast primary).
+    write_large("head-future", 1, 0xA1)?;
+    // Clock regresses back to `base_ms` for seq 2..=4.
+    clock_ms.store(base_ms, Ordering::Relaxed);
+    write_large("tail-2", 2, 0xA2)?;
+    write_large("tail-3", 3, 0xA3)?;
+    write_large("tail-4", 4, 0xA4)?;
+
+    // Advance mandatory GSI cursor across all 4 sequences.
+    let applier = GsiApplier::new(&engine);
+    assert_eq!(applier.apply_local_gsi_batch(tid, 16)?.applied, 4);
+    assert_eq!(spy.total_live_refs(), 8); // 4 primary rows + 4 out-of-line CDC records.
+
+    // At base_ms + retention, seq 2..=4 are expired while seq 1 is still live for 60s.
+    clock_ms.store(base_ms + CDC_STREAM_RETENTION_MS, Ordering::Relaxed);
+    let step = applier.reclaim_expired_cdc_step(tid, 8)?;
+    assert_eq!(step.deleted, 3);
+    assert!(!step.has_more);
+    assert_eq!(
+        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
+        1
+    );
+    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 1);
+    // 4 primary rows + 1 still-live CDC record (seq 1).
+    assert_eq!(spy.total_live_refs(), 5);
+    let remaining = engine.poll_cdc(&PollCdcReq {
+        table_id: tid,
+        partition_id: PartitionId(1),
+        after_sequence: 0,
+        limit: 8,
+    })?;
+    assert_eq!(remaining.records.len(), 1);
+    assert_eq!(remaining.records[0].sequence, 1);
+
+    // Once seq 1 itself expires, it is reclaimed cleanly.
+    clock_ms.store(
+        base_ms + 60_000 + CDC_STREAM_RETENTION_MS,
+        Ordering::Relaxed,
+    );
+    assert_eq!(applier.reclaim_expired_cdc(tid, 8)?, 1);
+    assert_eq!(
+        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
+        0
+    );
+    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 0);
+    assert_eq!(spy.total_live_refs(), 4);
+
+    engine.delete_table(tid)?;
+    assert_eq!(spy.total_live_refs(), 0);
+    Ok(())
+}
+
+#[test]
+fn wave16b_reclaim_cursor_advances_across_large_live_prefix_with_bounded_scan() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("cdc-cursor-advance.img"));
+    let shard_tx = open_cluster_block_transport(dir.path(), "slabs-cursor")?;
+    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
+    let base_ms = 1_700_000_000_000u64;
+    let clock_ms = Arc::new(AtomicU64::new(base_ms + 60_000));
+    let clock_ref = Arc::clone(&clock_ms);
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)));
+
+    let tid = TableId(1606);
+    let mut schema = simple_schema(tid, "orders-cursor-advance", "pk", true);
+    schema.stream_specification = Some(contracts::table::StreamSpecification {
+        enabled: true,
+        view_type: Some(contracts::table::StreamViewType::KeysOnly),
+        label_ms: 1,
+    });
+    engine.create_table(&schema)?;
+
+    // Write 80 live records at base_ms + 60s (larger than scan_budget=64 for limit=4).
+    for i in 1..=80i64 {
+        put(
+            &engine,
+            tid,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S(format!("live-{i}"))),
+                ("sk".into(), AttributeValue::N(i.to_string())),
+            ]),
+        )?;
+    }
+    // Clock regresses back to base_ms for 6 records that will expire before the head.
+    clock_ms.store(base_ms, Ordering::Relaxed);
+    for i in 81..=86i64 {
+        put(
+            &engine,
+            tid,
+            BTreeMap::from([
+                ("pk".into(), AttributeValue::S(format!("exp-{i}"))),
+                ("sk".into(), AttributeValue::N(i.to_string())),
+            ]),
+        )?;
+    }
+
+    clock_ms.store(base_ms + CDC_STREAM_RETENTION_MS, Ordering::Relaxed);
+    let applier = GsiApplier::new(&engine);
+    // Pass 1 scans the first 64 live records, deletes 0, and persists the cursor at seq 64.
+    let s1 = applier.reclaim_expired_cdc_step(tid, 4)?;
+    assert_eq!(s1.deleted, 0);
+    assert!(!s1.has_more);
+    // Pass 2 resumes after seq 64, skips 16 live records, and deletes 4 expired records (limit=4).
+    let s2 = applier.reclaim_expired_cdc_step(tid, 4)?;
+    assert_eq!(s2.deleted, 4);
+    assert!(s2.has_more);
+    // Pass 3 deletes the remaining 2 expired records (seq 85..=86).
+    let s3 = applier.reclaim_expired_cdc_step(tid, 4)?;
+    assert_eq!(s3.deleted, 2);
+    assert_eq!(
+        count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?,
+        80
+    );
+    assert_eq!(engine.table_metrics(tid)?.cdc_events_pending, 80);
+    Ok(())
+}
+
+#[test]
+fn wave16b_reclaim_fixed_sweeps_revisit_expired_head_under_sustained_writes() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let store = open_store(&dir.path().join("cdc-sustained.img"));
+    let shard_tx = open_cluster_block_transport(dir.path(), "slabs-sustained")?;
+    let spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "meta", 1, &shard_tx)?);
+    let base = 1_700_000_000_000u64;
+    let clock = Arc::new(AtomicU64::new(base));
+    let clock_ref = Arc::clone(&clock);
+    let engine = TableEngine::new(Arc::clone(&store), Arc::clone(&spy) as Arc<dyn SlabPort>)
+        .with_clock(Arc::new(move || clock_ref.load(Ordering::Relaxed)))
+        .with_cdc_retention_ms(3000);
+    let tid = TableId(1608);
+    let mut schema = simple_schema(tid, "cdc-sustained", "pk", false);
+    schema.stream_specification = Some(contracts::table::StreamSpecification {
+        enabled: true,
+        view_type: Some(contracts::table::StreamViewType::NewImage),
+        label_ms: 1,
+    });
+    engine.create_table(&schema)?;
+    let applier = GsiApplier::new(&engine);
+    // Exactly one scan budget of fresh records per worker tick; the old cursor
+    // would scan only the latest 64 records forever, never revisit seq 1,
+    // and never trigger the catch-up burst.
+    for tick in 0..18u64 {
+        clock.store(base + tick * 1000, Ordering::Relaxed);
+        for n in 0..64 {
+            put(
+                &engine,
+                tid,
+                BTreeMap::from([
+                    ("pk".into(), AttributeValue::S("hot-row".into())),
+                    (
+                        "revision".into(),
+                        AttributeValue::N((tick * 64 + n).to_string()),
+                    ),
+                ]),
+            )?;
+        }
+        loop {
+            let step = applier.reclaim_expired_cdc_step(tid, 16)?;
+            if !step.has_more || step.deleted == 0 {
+                break;
+            }
+        }
+        if tick >= 3 {
+            assert!(store.snapshot()?.get(&keys::cdc_key(tid, 1)?)?.is_none());
+        }
+        if tick == 8 {
+            assert!(
+                store
+                    .snapshot()?
+                    .get(&keys::cdc_key(tid, 64 * 3)?)?
+                    .is_none()
+            );
+        }
+        // The tail is still growing; reclamation must keep storage bounded
+        // during the workload, not merely after producers have stopped.
+        let retained = count_prefix(&store.snapshot()?, &keys::cdc_prefix(tid)?)?;
+        assert!(
+            retained <= 64 * 6,
+            "retained {retained} records at tick {tick}"
+        );
+        assert_eq!(
+            engine.table_metrics(tid)?.cdc_events_pending,
+            retained as u64
+        );
+    }
+
+    engine.delete_table(tid)?;
+    assert_eq!(
+        count_prefix(&store.snapshot()?, &keys::table_prefix(tid)?)?,
+        0
+    );
+    assert_eq!(spy.total_live_refs(), 0);
+    Ok(())
+}
+
+#[test]
+fn wave16b_split_import_advances_older_target_schema_and_rejects_stale_snapshot() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let shard_tx = open_cluster_block_transport(dir.path(), "slabs-split-schema")?;
+    let src_spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "src", 1, &shard_tx)?);
+    let dst_spy = RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "dst", 2, &shard_tx)?);
+    let stale_spy =
+        RefCountSpySlab::wrap(open_cluster_slab_fabric(dir.path(), "stale", 3, &shard_tx)?);
+
+    let src = TableEngine::new(
+        open_store(&dir.path().join("split-schema-src.img")),
+        Arc::clone(&src_spy) as Arc<dyn SlabPort>,
+    );
+    let dst = TableEngine::new(
+        open_store(&dir.path().join("split-schema-dst.img")),
+        Arc::clone(&dst_spy) as Arc<dyn SlabPort>,
+    );
+    let stale_src = TableEngine::new(
+        open_store(&dir.path().join("split-schema-stale.img")),
+        Arc::clone(&stale_spy) as Arc<dyn SlabPort>,
+    );
+
+    let tid = TableId(1607);
+    let mut base_schema = simple_schema(tid, "split-stream-schema", "pk", true);
+    base_schema.incarnation = 42;
+    src.create_table(&base_schema)?;
+    dst.create_table(&base_schema)?;
+    stale_src.create_table(&base_schema)?;
+
+    // Stale source exports a v0 (disabled) snapshot page before enabling streams.
+    put(
+        &stale_src,
+        tid,
+        BTreeMap::from([
+            ("pk".into(), AttributeValue::S("m-stale".into())),
+            ("sk".into(), AttributeValue::N("1".into())),
+        ]),
+    )?;
+    let stale_page = stale_src.export_range_snapshot(tid, &[], None)?;
+
+    // Authoritative source enables stream (v0 -> v1), writes an item, and exports v1 snapshot.
+    src.update_table_schema(
+        tid,
+        0,
+        &contracts::table::TableSchemaUpdate::SetStreamSpecification(
+            contracts::table::StreamSpecification {
+                enabled: true,
+                view_type: Some(contracts::table::StreamViewType::NewImage),
+                label_ms: 1_700_000_000_000,
+            },
+        ),
+    )?;
+    put(
+        &src,
+        tid,
+        BTreeMap::from([
+            ("pk".into(), AttributeValue::S("p-1".into())),
+            ("sk".into(), AttributeValue::N("1".into())),
+        ]),
+    )?;
+    let enabled_page = src.export_range_snapshot(tid, &[], None)?;
+
+    // Importing the v1 snapshot onto v0 target must advance target to v1 (enabled).
+    assert_eq!(dst.get_table_schema(tid)?.schema_version, 0);
+    assert!(!dst.get_table_schema(tid)?.stream_enabled());
+    assert_eq!(dst.import_range_snapshot(&enabled_page)?, 1);
+    let dst_schema = dst.get_table_schema(tid)?;
+    assert_eq!(dst_schema.schema_version, 1);
+    assert!(dst_schema.stream_enabled());
+
+    // Subsequent write on dst must emit a real /cdc/ record.
+    put(
+        &dst,
+        tid,
+        BTreeMap::from([
+            ("pk".into(), AttributeValue::S("p-2".into())),
+            ("sk".into(), AttributeValue::N("2".into())),
+        ]),
+    )?;
+    assert_eq!(
+        count_prefix(&dst.store().snapshot()?, &keys::cdc_prefix(tid)?)?,
+        1
+    );
+
+    // Importing a stale v0 snapshot onto v1 target must fail closed with ImportSchemaMismatch.
+    let err = dst.import_range_snapshot(&stale_page).unwrap_err();
+    assert!(
+        matches!(err, Error::Conflict(_)),
+        "expected ImportSchemaMismatch conflict, got {err:?}"
+    );
+    assert_eq!(dst.get_table_schema(tid)?.schema_version, 1);
+    assert!(dst.get_table_schema(tid)?.stream_enabled());
     Ok(())
 }

@@ -27,6 +27,9 @@ toml.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+aws-sdk-dynamodbstreams.workspace = true
+aws-smithy-runtime-api.workspace = true
+hyper = { workspace = true, features = ["client", "http1"] }
 gateway-kit = { path = "../../crates/gateway-kit", features = ["test-support"] }
 contracts = { path = "../../crates/contracts", features = ["test-support"] }
 pki = { path = "../../crates/pki" }

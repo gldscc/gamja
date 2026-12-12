@@ -57,6 +57,7 @@ impl FunctionEventDispatcher for RecordingFunctionDispatcher {
         source_bucket_arn: &str,
         source_namespace: &str,
         payload_json: String,
+        _trace: Option<s3::notification::S3DispatchTrace>,
     ) -> std::result::Result<(), String> {
         self.events.lock().push((
             function_arn.to_owned(),
@@ -687,6 +688,7 @@ impl FunctionEventDispatcher for SignedGatewayVerifierDispatcher {
         source_bucket_arn: &str,
         source_namespace: &str,
         payload_json: String,
+        _trace: Option<s3::notification::S3DispatchTrace>,
     ) -> std::result::Result<(), String> {
         let verified = self.sign_and_verify(
             function_arn,

@@ -1,25 +1,31 @@
 //! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
 
+mod cdc;
 mod hybrid;
+mod input;
+use input::FrameInput;
+pub use input::decode_attribute_chunks_with_limit;
 mod platform;
 mod req_dec;
 mod req_enc;
 mod resp;
 mod schema;
 
+pub use cdc::encoded_cdc_record_wire_bytes;
 pub use platform::{
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
-    decode_platform_rpc_request, decode_platform_rpc_response, encode_ensure_platform_tables_reply,
+    decode_platform_rpc_request, decode_platform_rpc_response,
+    decode_platform_rpc_response_versioned, encode_ensure_platform_tables_reply,
     encode_ensure_platform_tables_request, encode_platform_rpc_request,
     encode_platform_rpc_request_versioned, encode_platform_rpc_response,
     encode_platform_rpc_response_versioned,
 };
 pub use req_enc::{TableWireVersion, encode_rpc_request_versioned};
-pub use resp::encode_rpc_response_versioned;
+pub use resp::{decode_rpc_response, decode_rpc_response_versioned, encode_rpc_response_versioned};
 
 use super::{
     dto::{
-        AbortTransactReq, AckCdcReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
+        AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, CompactVectorsReq, CompactVectorsResp, PollCdcReq, PollCdcResp,
         PrepareTransactReq, PrepareTransactResp, TableMetricsSnapshot, TransactWriteAction,
         TransactWriteReq, TransactWriteResp, VectorQueryReq, VectorQueryResp,
@@ -32,7 +38,7 @@ use super::{
     },
     item::{AttributeValue, Item, MAX_ITEM_BYTES},
     partition::{PartitionDirectorySnapshot, PartitionRange},
-    schema::{TableId, TableName, TableSchema, TableSpec},
+    schema::{TableId, TableName, TableSchema, TableSchemaUpdate, TableSpec},
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -59,6 +65,7 @@ enum FrameKind {
     EnsurePlatformReq = 8,
     EnsurePlatformReply = 9,
     TableSchemaV2 = 10,
+    TableSchemaV3 = 11,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -85,12 +92,17 @@ pub enum TableRpcRequest {
         pk_bytes: Vec<u8>,
     },
     PollCdc(PollCdcReq),
-    AckCdc(AckCdcReq),
+
     GetMetrics(TableId),
     HybridQuery(HybridQueryReq),
     MultiVectorQuery(MultiVectorQueryReq),
     /// Id-less `CreateTable`; the table catalog owner assigns the id (#889).
     CreateTable(Box<TableSpec>),
+    UpdateTableSchema {
+        table_id: TableId,
+        expected_schema_version: u64,
+        update: TableSchemaUpdate,
+    },
     ListTables,
     DeleteTable(TableId),
     ApplyGsiBatch(ApplyGsiBatchReq),
@@ -172,6 +184,10 @@ pub fn decode_attribute_value(bytes: &[u8]) -> Result<AttributeValue> {
 
 /// Decodes a `GJTB01`-framed `AttributeValue` enforcing an explicit byte cap (`400 KiB` or `16 MiB`).
 pub fn decode_attribute_value_with_limit(bytes: &[u8], max_bytes: usize) -> Result<AttributeValue> {
+    decode_attribute_input(bytes.into(), max_bytes)
+}
+
+fn decode_attribute_input(bytes: FrameInput<'_>, max_bytes: usize) -> Result<AttributeValue> {
     decode_framed_with_limits(
         bytes,
         FrameKind::AttributeValue,
@@ -235,7 +251,7 @@ pub fn hash_transact_write_req(req: &TransactWriteReq) -> Result<[u8; 32]> {
 
 pub fn encode_table_schema(schema: &TableSchema) -> Result<Vec<u8>> {
     schema.validate()?;
-    encode_framed(FrameKind::TableSchemaV2, |w| w.write_schema_v2(schema))
+    encode_framed(FrameKind::TableSchemaV3, |w| w.write_schema_v3(schema))
 }
 
 pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
@@ -245,21 +261,18 @@ pub fn decode_table_schema(bytes: &[u8]) -> Result<TableSchema> {
     if &bytes[..6] != TABLE_WIRE_MAGIC {
         return Err(Error::corruption("invalid table wire magic"));
     }
-    let with_incarnation = match bytes[6] {
-        k if k == FrameKind::TableSchema as u8 => false,
-        k if k == FrameKind::TableSchemaV2 as u8 => true,
-        _ => return Err(Error::corruption("unexpected table wire frame kind")),
-    };
+
     let mut r = Reader {
-        buf: &bytes[7..],
+        buf: (&bytes[7..]).into(),
         max_item_bytes: MAX_ITEM_BYTES,
     };
-    let schema = if with_incarnation {
-        r.read_schema_v2()?
-    } else {
-        r.read_schema_v1()?
+    let schema = match bytes[6] {
+        k if k == FrameKind::TableSchema as u8 => r.read_schema_v1()?,
+        k if k == FrameKind::TableSchemaV2 as u8 => r.read_schema_v2()?,
+        k if k == FrameKind::TableSchemaV3 as u8 => r.read_schema_v3()?,
+        _ => return Err(Error::corruption("unexpected table wire frame kind")),
     };
-    if !r.buf.is_empty() {
+    if r.buf.len() != 0 {
         return Err(Error::corruption("trailing bytes in table wire frame"));
     }
     schema.validate()?;
@@ -304,11 +317,8 @@ pub fn encode_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_framed(FrameKind::RpcResponse, |w| w.write_rpc_resp(resp))
 }
 
-pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
-    decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp())
-}
-
-const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
+/// Maximum encoded frame size for the selected logical item limit.
+pub const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {
     if max_item_bytes <= MAX_ITEM_BYTES {
         MAX_WIRE_FRAME_BYTES
     } else {
@@ -372,28 +382,28 @@ fn decode_framed<T>(
     )
 }
 
-fn decode_framed_with_limits<T>(
-    bytes: &[u8],
+fn decode_framed_with_limits<'a, T>(
+    bytes: impl Into<FrameInput<'a>>,
     expected_kind: FrameKind,
     max_frame_bytes: usize,
     max_item_bytes: usize,
     f: impl FnOnce(&mut Reader<'_>) -> Result<T>,
 ) -> Result<T> {
-    if bytes.len() > max_frame_bytes || bytes.len() < TABLE_WIRE_MAGIC.len() + 1 {
-        return Err(Error::corruption("invalid table wire frame size"));
-    }
-    if &bytes[..6] != TABLE_WIRE_MAGIC {
-        return Err(Error::corruption("invalid table wire magic"));
-    }
-    if bytes[6] != expected_kind as u8 {
-        return Err(Error::corruption("unexpected table wire frame kind"));
-    }
     let mut r = Reader {
-        buf: &bytes[7..],
+        buf: bytes.into(),
         max_item_bytes,
     };
+    if r.buf.len() > max_frame_bytes || r.buf.len() < TABLE_WIRE_MAGIC.len() + 1 {
+        return Err(Error::corruption("invalid table wire frame size"));
+    }
+    if &r.take::<6>()? != TABLE_WIRE_MAGIC {
+        return Err(Error::corruption("invalid table wire magic"));
+    }
+    if r.u8()? != expected_kind as u8 {
+        return Err(Error::corruption("unexpected table wire frame kind"));
+    }
     let val = f(&mut r)?;
-    if !r.buf.is_empty() {
+    if r.buf.len() != 0 {
         return Err(Error::corruption("trailing bytes in table wire frame"));
     }
     Ok(val)
@@ -506,18 +516,14 @@ impl<'a> Writer<'a> {
 }
 
 pub(crate) struct Reader<'a> {
-    pub(crate) buf: &'a [u8],
+    buf: FrameInput<'a>,
     pub(crate) max_item_bytes: usize,
 }
 
 impl<'a> Reader<'a> {
     pub(crate) fn take<const N: usize>(&mut self) -> Result<[u8; N]> {
-        let Some((head, rest)) = self.buf.split_at_checked(N) else {
-            return Err(Error::corruption("truncated table wire frame"));
-        };
-        let bytes = model::binary::read_bytes(head)
-            .map_err(|_| Error::corruption("truncated table wire frame"))?;
-        self.buf = rest;
+        let mut bytes = [0; N];
+        self.buf.read_into(&mut bytes)?;
         Ok(bytes)
     }
 
@@ -572,9 +578,7 @@ impl<'a> Reader<'a> {
                 "bounded byte slice exceeded or truncated",
             ));
         }
-        let (head, rest) = self.buf.split_at(len);
-        self.buf = rest;
-        Ok(head.to_vec())
+        self.buf.read_vec(len)
     }
 
     pub(crate) fn str(&mut self, max_len: usize) -> Result<String> {

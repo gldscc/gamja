@@ -4,8 +4,8 @@ use super::{
     platform::{authorize_table_schema_peer, require_table_schema_peer},
     platform_ids::MAX_ALLOCATION_ATTEMPTS,
     rpc::{
-        drop_schema_on_partition_primaries, resolve_group_primary_client, resolve_table_schema,
-        sync_schema_to_partition_primaries,
+        drop_schema_on_partition_primaries, reconcile_table_schema_publication,
+        resolve_group_primary_client, resolve_table_schema, sync_schema_to_partition_primaries,
     },
 };
 use crate::{
@@ -72,7 +72,7 @@ pub(super) fn create_and_sync_table(
 }
 
 /// The allocated `id` was committed by a concurrent create or platform binding.
-fn is_table_id_contention(err: &Error, id: TableId) -> bool {
+pub(super) fn is_table_id_contention(err: &Error, id: TableId) -> bool {
     is_table_id_conflict(err)
         || matches!(err, Error::Conflict(msg) if msg.as_ref() == table_id_exists_message(id))
 }
@@ -159,6 +159,55 @@ pub(super) fn handle_create_table(
         Ok((schema, directory)) => ok_json(&CreateTableReply { schema, directory }),
         Err(resp) => resp,
     }
+}
+
+pub(super) fn handle_update_table_schema(
+    consensus: &ConsensusEngine,
+    _peer: PeerPrincipal,
+    req: transport::control::UpdateTableSchemaRequest,
+) -> ControllerHttpResponse {
+    if let Err(err) = consensus.require_leader() {
+        return propose_error_response(err);
+    }
+    if let Err(err) = req.validate() {
+        return error_response(err);
+    }
+    let schema = match resolve_table_schema(consensus, Some(req.table_id), None) {
+        Ok(s) => s,
+        Err(err) => return error_response(err),
+    };
+    if schema.is_platform_managed() {
+        return error_response(Error::Unauthorized);
+    }
+    let committed = match consensus.propose(ControllerCommand::UpdateTableSchema {
+        table_id: req.table_id,
+        expected_schema_version: req.expected_schema_version,
+        update: req.update,
+    }) {
+        Ok(o) => o,
+        Err(err) => return propose_error_response(err),
+    };
+    if let Err(err) = committed.into_result() {
+        return error_response(err);
+    }
+    if consensus
+        .store()
+        .get_table_schema_publication(req.table_id)
+        .is_some()
+        && let Err(err) = reconcile_table_schema_publication(consensus, req.table_id)
+    {
+        return propose_error_response(err);
+    }
+    let schema = match resolve_table_schema(consensus, Some(req.table_id), None) {
+        Ok(s) => s,
+        Err(err) => return error_response(err),
+    };
+    let directory = match consensus.store().get_partition_directory(schema.id) {
+        Ok(Some(d)) => d,
+        Ok(None) => return error_response(Error::NotFound),
+        Err(err) => return error_response(err),
+    };
+    ok_json(&DescribeTableReply { schema, directory })
 }
 
 pub(super) fn handle_describe_table(
@@ -368,7 +417,7 @@ pub(super) fn handle_compact_vectors(
     })
 }
 
-fn initial_partition_bounds(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+pub(super) fn initial_partition_bounds(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     if count <= 1 {
         return vec![(Vec::new(), None)];
     }

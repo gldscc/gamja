@@ -1,8 +1,9 @@
 //! `TableSplitPort` implementation for [`TableRuntime`].
 
 use super::TableRuntime;
-use contracts::table::{TableConflict, TableId, TableSchema};
+use contracts::table::{TableId, TableSchema};
 use model::{Error, Result};
+use table::engine::split::SplitSnapshotHeader;
 use transport::TableSplitPort;
 
 impl TableSplitPort for TableRuntime {
@@ -53,11 +54,7 @@ impl TableSplitPort for TableRuntime {
     }
 
     fn import_range_snapshot(&self, bytes: &[u8], op_id: u64) -> Result<usize> {
-        let res = self.timed_write(|| self.engine.import_range_snapshot_for_op(bytes, op_id));
-        if res.is_ok() {
-            self.metrics.refresh_inventory(&self.engine);
-        }
-        res
+        self.timed_import(|| self.engine.import_range_snapshot_for_op(bytes, op_id))
     }
 
     fn seal_split_range(&self, req: &contracts::table::SplitSealReq) -> Result<u64> {
@@ -82,24 +79,10 @@ impl TableSplitPort for TableRuntime {
     fn sync_table_schema(&self, schema: &TableSchema) -> Result<()> {
         schema.validate()?;
         self.runtime.require_healthy()?;
-        match self.engine.get_table_schema(schema.id) {
-            Ok(existing) => {
-                if *existing == *schema {
-                    return Ok(());
-                }
-                return Err(TableConflict::TableSchemaMismatch.into());
-            }
-            Err(Error::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-        match self.create_table(schema) {
-            Ok(()) => Ok(()),
-            Err(Error::Conflict(msg)) => match self.engine.get_table_schema(schema.id) {
-                Ok(existing) if *existing == *schema => Ok(()),
-                _ => Err(Error::Conflict(msg)),
-            },
-            Err(err) => Err(err),
-        }
+        // Descriptor installation belongs to the router, which holds the
+        // lifecycle lock and checks the authoritative catalog before pinning.
+        self.timed_write(|| self.engine.sync_table_schema_revision(schema))
+            .map(|_| ())
     }
 
     fn drop_table_schema(&self, table_id: TableId) -> Result<()> {
@@ -108,5 +91,23 @@ impl TableSplitPort for TableRuntime {
             Ok(()) | Err(Error::NotFound) => Ok(()),
             Err(err) => Err(err),
         }
+    }
+}
+
+impl TableRuntime {
+    pub(crate) fn import_routed_snapshot(
+        &self,
+        header: SplitSnapshotHeader<'_>,
+        op_id: u64,
+    ) -> Result<usize> {
+        self.timed_import(|| self.engine.import_routed_snapshot(header, op_id))
+    }
+
+    fn timed_import(&self, import: impl FnOnce() -> Result<usize>) -> Result<usize> {
+        let res = self.timed_write(import);
+        if res.is_ok() {
+            self.metrics.refresh_inventory(&self.engine);
+        }
+        res
     }
 }

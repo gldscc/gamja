@@ -20,7 +20,9 @@ mod command_spec;
 mod completions;
 mod context;
 mod diag;
+mod function_schedule;
 mod http_client;
+mod iam;
 mod kvstore;
 mod lifecycle_cmd;
 mod mount_cmd;
@@ -32,6 +34,7 @@ mod remote;
 mod shield_cmd;
 mod storage;
 mod table_cmd;
+mod up;
 mod vault_cmd;
 
 use command_spec::{CommandDispatch, LocalCommand};
@@ -161,6 +164,7 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
     let format = global.output.or(ctx_output).unwrap_or(spec.default_output);
 
     match spec.dispatch {
+        CommandDispatch::Local(LocalCommand::Function) => function_schedule::run(rest, format),
         CommandDispatch::Local(LocalCommand::Completions) => match rest {
             [shell] => completions::run(text(shell)?),
             _ => Err(Error::InvalidArgument(command_spec::usage_text().into())),
@@ -173,6 +177,9 @@ pub fn run_args(args: &[OsString]) -> Result<()> {
         },
         CommandDispatch::Local(LocalCommand::Vault) => vault_cmd::run(rest, format),
         CommandDispatch::Local(LocalCommand::Kvstore) => kvstore::run(rest, format),
+        CommandDispatch::Local(LocalCommand::Iam) => iam::run(rest, format),
+        CommandDispatch::Local(LocalCommand::Up) => up::run_up(rest, format),
+        CommandDispatch::Local(LocalCommand::Down) => up::run_down(rest, format),
         CommandDispatch::Remote(remote_cmd) => {
             remote::run_command(remote_cmd, rest, global.context.as_deref(), format)
         }

@@ -159,9 +159,65 @@ impl ControllerCommand {
                 }
                 Ok(())
             }
+            Self::UpdateTableSchema {
+                table_id, update, ..
+            } => {
+                table_id.validate().map_err(map_invalid_arg)?;
+                match update {
+                    contracts::table::TableSchemaUpdate::SetStreamSpecification(spec) => {
+                        spec.validate().map_err(map_invalid_arg)
+                    }
+                }
+            }
+            Self::CompleteTableSchemaPublication {
+                table_id,
+                schema_version,
+                expected_directory_epoch,
+            } => {
+                table_id.validate().map_err(map_invalid_arg)?;
+                if *schema_version == 0 || *expected_directory_epoch == 0 {
+                    return Err(invalid_domain_arg(
+                        "complete_table_schema_publication requires nonzero schema_version and directory epoch",
+                    ));
+                }
+                Ok(())
+            }
             Self::DeleteTable { .. } => Ok(()),
             Self::ReservePlatformTableIds { records, .. } => {
                 validate_platform_table_id_batch(records).map_err(map_invalid_arg)
+            }
+            Self::CreateGenerationTable(cmd) => {
+                cmd.schema.validate().map_err(map_invalid_arg)?;
+                cmd.generation.validate().map_err(map_invalid_arg)?;
+                cmd.directory.validate().map_err(map_invalid_arg)?;
+                if cmd.directory.table_id != cmd.schema.id {
+                    return Err(invalid_domain_arg(
+                        "partition directory table_id mismatches generation table schema id",
+                    ));
+                }
+                for group in &cmd.replica_groups {
+                    group.validate().map_err(map_invalid_arg)?;
+                }
+                Ok(())
+            }
+            Self::SwapTableGeneration {
+                table_name,
+                expected_old_table_id,
+                new_table_id,
+                ..
+            } => {
+                contracts::table::TableName::validate_str(table_name).map_err(map_invalid_arg)?;
+                expected_old_table_id.validate().map_err(map_invalid_arg)?;
+                new_table_id.validate().map_err(map_invalid_arg)?;
+                if expected_old_table_id == new_table_id {
+                    return Err(invalid_domain_arg(
+                        "swap_table_generation requires distinct old and new table_ids",
+                    ));
+                }
+                Ok(())
+            }
+            Self::DropGenerationTable { table_id, .. } => {
+                table_id.validate().map_err(map_invalid_arg)
             }
             _ => Err(invalid_domain_arg("unexpected non-tables command")),
         }

@@ -1,4 +1,7 @@
-use super::IndexTarget;
+use super::{
+    IndexTarget,
+    persist::{RetainedLogicalInventory, measure_retained_logical_inventory},
+};
 use crate::{
     engine::{
         TableEngine,
@@ -72,23 +75,42 @@ pub(super) struct CollectedDeltaBatch {
     pub(super) next_record_version: u64,
 }
 
+pub(super) struct LoadedIndexState {
+    pub(super) old_manifest: VecIndexManifest,
+    pub(super) manifest_present: bool,
+    pub(super) dir: CentroidDirectory,
+    pub(super) manifest_key: Vec<u8>,
+    pub(super) cold_manifest: Option<ColdVectorManifest>,
+    pub(super) retained_inventory: RetainedLogicalInventory,
+}
+
 pub(super) fn load_index_state(
     snap: &Snapshot,
     slab: &dyn SlabPort,
     target: &IndexTarget,
     config: SpfreshConfig,
-) -> Result<(VecIndexManifest, CentroidDirectory, Vec<u8>)> {
+) -> Result<LoadedIndexState> {
     let manifest_key = VecIndexManifest::meta_key(target.table_id, target.vidx_id)?;
-    let old_manifest = match snap.get(&manifest_key)? {
-        Some(raw) => VecIndexManifest::decode(&raw)?,
-        None => VecIndexManifest::default(),
+    let (old_manifest, manifest_present) = match snap.get(&manifest_key)? {
+        Some(raw) => (VecIndexManifest::decode(&raw)?, true),
+        None => (VecIndexManifest::default(), false),
     };
     let dir = match store_io::load_centroid_directory(snap, slab, target.table_id, target.vidx_id)?
     {
         Some(d) => d,
         None => CentroidDirectory::new(config)?,
     };
-    Ok((old_manifest, dir, manifest_key))
+    let cold_manifest = load_cold_manifest_snap(snap, slab, target.table_id, target.vidx_id)?;
+    let retained_inventory =
+        measure_retained_logical_inventory(snap, target, cold_manifest.as_ref())?;
+    Ok(LoadedIndexState {
+        old_manifest,
+        manifest_present,
+        dir,
+        manifest_key,
+        cold_manifest,
+        retained_inventory,
+    })
 }
 
 pub(super) fn collect_delta_batch(
@@ -166,6 +188,7 @@ pub(super) fn apply_delta_mutations(
     snap: &Snapshot,
     target: &IndexTarget,
     dir: &CentroidDirectory,
+    cold_manifest: Option<ColdVectorManifest>,
     batch: &CollectedDeltaBatch,
 ) -> Result<(LireOutcome, Option<ColdVectorManifest>, Vec<ExtentPtr>)> {
     let upsert_refs: Vec<VectorUpsert<'_>> = batch
@@ -181,7 +204,6 @@ pub(super) fn apply_delta_mutations(
         .collect();
 
     let slab = engine.slab_port().as_ref();
-    let cold_manifest = load_cold_manifest_snap(snap, slab, target.table_id, target.vidx_id)?;
     let mut storage = SnapshotPostingStorage {
         snap,
         slab,

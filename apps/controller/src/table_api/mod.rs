@@ -2,6 +2,7 @@
 //! and the platform-table `TableId` catalog routes `/v1/ctrl/tables/platform/{ensure,adopt}`.
 
 mod crud;
+mod generations;
 #[cfg(test)]
 mod peer_scope_tests;
 mod platform;
@@ -10,6 +11,7 @@ mod rpc;
 
 pub(crate) use platform::authorize_table_schema_peer;
 pub(crate) use platform_ids::table_id_conflicts_total;
+pub(crate) use rpc::reconcile_all_table_schema_publications;
 
 use crate::{
     api::{
@@ -75,6 +77,16 @@ pub(crate) async fn handle_request(
                 TABLE_MUTATE_ROLES,
                 "table create worker failed",
                 crud::handle_create_table,
+            )
+            .await
+        }
+        "/v1/ctrl/tables/update" => {
+            dispatch_write(
+                consensus,
+                req,
+                TABLE_MUTATE_ROLES,
+                "table update worker failed",
+                crud::handle_update_table_schema,
             )
             .await
         }
@@ -164,6 +176,36 @@ pub(crate) async fn handle_request(
                 platform_ids::PLATFORM_TABLE_ID_ROLES,
                 "platform table adopt worker failed",
                 platform_ids::handle_adopt_platform_tables,
+            )
+            .await
+        }
+        transport::CREATE_GENERATION_TABLE_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                generations::GENERATION_OWNER_ROLES,
+                "table generation create worker failed",
+                generations::handle_create_generation_table,
+            )
+            .await
+        }
+        transport::SWAP_TABLE_GENERATION_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                generations::GENERATION_OWNER_ROLES,
+                "table generation swap worker failed",
+                generations::handle_swap_table_generation,
+            )
+            .await
+        }
+        transport::DROP_GENERATION_TABLE_PATH => {
+            dispatch_write(
+                consensus,
+                req,
+                generations::GENERATION_OWNER_ROLES,
+                "table generation drop worker failed",
+                generations::handle_drop_generation_table,
             )
             .await
         }

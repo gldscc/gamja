@@ -42,6 +42,68 @@ fn doc(id: &str, ns: &str, kind: PolicyKind, json: &str) -> AuthzDoc {
     }
 }
 
+/// Evaluate `effective` with both `NoTrace` and `Recorder`, asserting identical decisions
+/// and consistent `EvalTrace::decision`, and return the decision for expected-value checks.
+fn eval_both(effective: &EffectiveSet, req: &RequestContext<'_>) -> Decision {
+    let d_fast = evaluate(effective, req, &mut NoTrace);
+    let mut rec = Recorder::new();
+    let d_traced = evaluate(effective, req, &mut rec);
+    assert_eq!(
+        d_fast, d_traced,
+        "NoTrace != Recorder for action={} resource={}",
+        req.action, req.resource
+    );
+    assert_eq!(
+        rec.into_eval_trace(d_traced).decision,
+        d_fast,
+        "EvalTrace::decision != NoTrace for action={} resource={}",
+        req.action,
+        req.resource
+    );
+    d_fast
+}
+
+/// Evaluate `trust_policy` with both `NoTrace` and `Recorder`, asserting identical decisions
+/// and consistent `EvalTrace::decision`, and return the decision for expected-value checks.
+fn eval_trust_both(
+    trust_policy: &CompiledPolicy,
+    doc_id: &str,
+    req: &RequestContext<'_>,
+) -> Decision {
+    let d_fast = evaluate_trust_policy(trust_policy, doc_id, req, &mut NoTrace);
+    let mut rec = Recorder::new();
+    let d_traced = evaluate_trust_policy(trust_policy, doc_id, req, &mut rec);
+    assert_eq!(
+        d_fast, d_traced,
+        "NoTrace != Recorder trust decision for doc_id={doc_id} action={} resource={}",
+        req.action, req.resource
+    );
+    assert_eq!(
+        rec.into_eval_trace(d_traced).decision,
+        d_fast,
+        "EvalTrace::decision != NoTrace trust decision for doc_id={doc_id} action={} resource={}",
+        req.action,
+        req.resource
+    );
+    d_fast
+}
+
+/// Run the entire existing evaluator test corpus through both `NoTrace` and `Recorder`,
+/// asserting that each path preserves every expected decision.
+pub(super) fn run_existing_evaluator_corpus_both_tracers() {
+    anti_traversal_and_literal_wildcard_substitution_fail_closed();
+    web_identity_trust_policy_and_principal_matching();
+    s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence();
+    property_notrace_equals_recorder_across_varied_policies_and_requests();
+    builtin_peer_policies_match_all_roles_routes_and_state_namespaces();
+    email_verified_condition_and_platform_table_peer_policies();
+    service_principal_trust_compilation_and_matching();
+    iam_passed_to_service_condition_and_lambda_actions_and_arns();
+    unified_service_alias_and_registry_scope_matching_across_resource_conditions_and_principal();
+    stateless_gateways_never_write_auth_sessions_and_only_gateway_table_reaches_user_tables();
+    elasticache_and_kvstore_iam_policies_evaluate_bidirectionally();
+}
+
 #[test]
 fn dual_aws_and_gamja_arn_parsing_and_formatting() {
     let aws_role = "arn:aws:iam::000000000000:role/reader";
@@ -159,20 +221,18 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
     .unwrap();
 
     assert_eq!(
-        evaluate(
+        eval_both(
             &allow_set,
             &RequestContext::new(&star_p, "s3:GetObject", "arn:aws:s3:::shared/a*b?/k", 100),
-            &mut NoTrace
         ),
         Decision::Allow
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &allow_set,
             &RequestContext::new(&star_p, "s3:GetObject", "arn:aws:s3:::shared/axxxbz/k", 100),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     let deny_set = EffectiveSet::build(EffectiveSetInput {
@@ -191,21 +251,19 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
         star_spec.tags.insert("tenant_id".into(), bad_tag.into());
         let p = Principal::authenticated(star_spec.clone()).unwrap();
         assert_eq!(
-            evaluate(
+            eval_both(
                 &allow_set,
                 &RequestContext::new(&p, "s3:GetObject", "arn:aws:s3:::shared/other/k", 100),
-                &mut NoTrace
             ),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "Allow must reject unsafe tag {bad_tag:?}"
         );
         assert_eq!(
-            evaluate(
+            eval_both(
                 &deny_set,
                 &RequestContext::new(&p, "s3:GetObject", "arn:aws:s3:::shared/other/k", 100),
-                &mut NoTrace
             ),
-            Decision::Deny(DenyReason::ExplicitDeny),
+            Decision::Deny(DenyReason::EXPLICIT_DENY),
             "Deny must match fail-closed on unsafe tag {bad_tag:?}"
         );
     }
@@ -213,20 +271,18 @@ fn anti_traversal_and_literal_wildcard_substitution_fail_closed() {
     star_spec.tags.clear();
     let missing_p = Principal::authenticated(star_spec).unwrap();
     assert_eq!(
-        evaluate(
+        eval_both(
             &allow_set,
             &RequestContext::new(&missing_p, "s3:GetObject", "arn:aws:s3:::shared/k", 100),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &deny_set,
             &RequestContext::new(&missing_p, "s3:GetObject", "arn:aws:s3:::shared/k", 100),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ExplicitDeny)
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
     );
 
     // Control characters like NUL or \x1e inside claim/tag values must also fail closed.
@@ -299,13 +355,14 @@ fn web_identity_trust_policy_and_principal_matching() {
         evaluate_trust_policy(&trust, "trust-1", &ok_req, &mut recorder),
         Decision::Allow
     );
-    assert!(!recorder.entries.is_empty());
+    assert!(!recorder.sources().is_empty());
+    assert_eq!(eval_trust_both(&trust, "trust-1", &ok_req), Decision::Allow);
 
     let wrong_role = RequestContext::new(&gh_p, "sts:AssumeRoleWithWebIdentity", "*", 100)
         .with_target_role_name(Some("admin"));
     assert_eq!(
-        evaluate_trust_policy(&trust, "trust-1", &wrong_role, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        eval_trust_both(&trust, "trust-1", &wrong_role),
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Principal: "*" must NEVER match Anonymous; explicit {"Gamja": "anonymous"} matches Anonymous.
@@ -332,18 +389,16 @@ fn web_identity_trust_policy_and_principal_matching() {
     })
     .unwrap();
     assert_eq!(
-        evaluate(
+        eval_both(
             &set_star,
             &RequestContext::new(&anon, "s3:GetObject", "arn:aws:s3:::pub/x", 100),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &set_star,
             &RequestContext::new(&gh_p, "s3:GetObject", "arn:aws:s3:::pub/x", 100),
-            &mut NoTrace
         ),
         Decision::Allow
     );
@@ -359,10 +414,9 @@ fn web_identity_trust_policy_and_principal_matching() {
     })
     .unwrap();
     assert_eq!(
-        evaluate(
+        eval_both(
             &set_anon,
             &RequestContext::new(&anon, "s3:GetObject", "arn:aws:s3:::pub/x", 100),
-            &mut NoTrace
         ),
         Decision::Allow
     );
@@ -468,41 +522,38 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
     let bad_ip: IpAddr = "192.168.1.1".parse().unwrap();
 
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(&p, "s3:ListBucket", "arn:aws:s3:::shared", 100)
                 .with_s3_list(Some("acme/logs"), None, None)
                 .with_source_ip(Some(ip_v4)),
-            &mut NoTrace
         ),
         Decision::Allow
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(&p, "s3:ListBucket", "arn:aws:s3:::shared", 100)
                 .with_s3_list(Some("acme/logs"), None, None)
                 .with_source_ip(Some(ip_v6)),
-            &mut NoTrace
         ),
         Decision::Allow
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(&p, "s3:ListBucket", "arn:aws:s3:::shared", 100)
                 .with_s3_list(Some("acme/logs"), None, None)
                 .with_source_ip(Some(bad_ip)),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // DynamoDB LeadingKeys enforces ForAllValues fail-closed on empty keys.
     let good_keys = vec!["acme".to_owned()];
     let mixed_keys = vec!["acme".to_owned(), "other".to_owned()];
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(
                 &p,
@@ -511,12 +562,11 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
                 100
             )
             .with_leading_keys(&good_keys),
-            &mut NoTrace
         ),
         Decision::Allow
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(
                 &p,
@@ -525,12 +575,11 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
                 100
             )
             .with_leading_keys(&mixed_keys),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(
                 &p,
@@ -538,14 +587,13 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
                 "arn:aws:dynamodb:us-east-1:acme:table/acme-orders",
                 100
             ),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Session policy narrows dynamodb:GetItem (allowed in identity+boundary, denied by session).
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(
                 &p,
@@ -554,14 +602,13 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
                 100
             )
             .with_leading_keys(&good_keys),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::SessionPolicy)
+        Decision::Deny(DenyReason::SESSION_POLICY)
     );
 
     // Resource policy ORs with identity Allow for public-bucket, still respecting session policy.
     assert_eq!(
-        evaluate(
+        eval_both(
             &set,
             &RequestContext::new(
                 &p,
@@ -569,7 +616,6 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
                 "arn:aws:s3:::public-bucket/readme.md",
                 100
             ),
-            &mut NoTrace
         ),
         Decision::Allow
     );
@@ -595,12 +641,11 @@ fn s3_prefix_dynamodb_leading_keys_boundaries_and_resource_policy_precedence() {
     })
     .unwrap();
     assert_eq!(
-        evaluate(
+        eval_both(
             &blocked_by_boundary,
             &RequestContext::new(&p, "s3:PutObject", "arn:aws:s3:::shared/k", 100),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::AuthoringBoundary)
+        Decision::Deny(DenyReason::AUTHORING_BOUNDARY)
     );
 }
 
@@ -758,20 +803,18 @@ fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
 
         // Legacy /v1/state route and peer:State{Read,Write} actions are purged for all roles.
         assert!(
-            !evaluate(
+            !eval_both(
                 &set,
                 &RequestContext::new(&peer, "peer:RpcInvoke", "arn:gamja:rpc:::/v1/state", 100),
-                &mut NoTrace,
             )
             .is_allow(),
             "role={role} must deny purged /v1/state"
         );
         for action in ["peer:StateRead", "peer:StateWrite"] {
             assert!(
-                !evaluate(
+                !eval_both(
                     &set,
                     &RequestContext::new(&peer, action, "arn:gamja:state:::identity", 100),
-                    &mut NoTrace,
                 )
                 .is_allow(),
                 "role={role} must deny purged {action}"
@@ -796,12 +839,12 @@ fn builtin_peer_policies_match_all_roles_routes_and_state_namespaces() {
         let expected_off = matches!(role, "controller" | "cli-admin");
         let expected_on = matches!(role, "controller" | "cli-admin" | "console");
         assert_eq!(
-            evaluate(&set, &admin_req_off, &mut NoTrace).is_allow(),
+            eval_both(&set, &admin_req_off).is_allow(),
             expected_off,
             "role={role} admin off"
         );
         assert_eq!(
-            evaluate(&set, &admin_req_on, &mut NoTrace).is_allow(),
+            eval_both(&set, &admin_req_on).is_allow(),
             expected_on,
             "role={role} admin on"
         );
@@ -820,7 +863,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
     .unwrap();
     let p_unverified = role_principal("acme", "reader", "s1");
     assert_eq!(
-        evaluate_trust_policy(
+        eval_trust_both(
             &trust_pol,
             "acme",
             &RequestContext::new(
@@ -829,12 +872,11 @@ fn email_verified_condition_and_platform_table_peer_policies() {
                 "arn:gamja:iam::acme:role/reader",
                 100,
             ),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
-        evaluate_trust_policy(
+        eval_trust_both(
             &trust_pol,
             "acme",
             &RequestContext::new(
@@ -844,7 +886,6 @@ fn email_verified_condition_and_platform_table_peer_policies() {
                 100,
             )
             .with_email_verified(Some(true)),
-            &mut NoTrace
         ),
         Decision::Allow
     );
@@ -873,7 +914,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
     };
     let p_claim = Principal::authenticated(verified_claims_spec.clone()).unwrap();
     assert_eq!(
-        evaluate_trust_policy(
+        eval_trust_both(
             &trust_pol,
             "acme",
             &RequestContext::new(
@@ -882,7 +923,6 @@ fn email_verified_condition_and_platform_table_peer_policies() {
                 "arn:gamja:iam::acme:role/reader",
                 100,
             ),
-            &mut NoTrace
         ),
         Decision::Allow
     );
@@ -891,7 +931,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         .insert("email_verified".into(), vec!["false".into()]);
     let p_claim_false = Principal::authenticated(verified_claims_spec).unwrap();
     assert_eq!(
-        evaluate_trust_policy(
+        eval_trust_both(
             &trust_pol,
             "acme",
             &RequestContext::new(
@@ -900,9 +940,8 @@ fn email_verified_condition_and_platform_table_peer_policies() {
                 "arn:gamja:iam::acme:role/reader",
                 100,
             ),
-            &mut NoTrace
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Verify PEER_POLICIES platform-table ACL matrix across Stage 2 roles.
@@ -942,12 +981,7 @@ fn email_verified_condition_and_platform_table_peer_policies() {
         })
         .unwrap();
         let res = format!("arn:gamja:platform-table:::service/{service}/{table}");
-        evaluate(
-            &set,
-            &RequestContext::new(&peer, action, &res, 100),
-            &mut NoTrace,
-        )
-        .is_allow()
+        eval_both(&set, &RequestContext::new(&peer, action, &res, 100)).is_allow()
     };
 
     assert!(check_peer(
@@ -1302,36 +1336,36 @@ fn service_principal_trust_compilation_and_matching() {
     );
 
     assert_eq!(
-        evaluate_trust_policy(&single, "trust", &req_lambda, &mut NoTrace),
+        eval_trust_both(&single, "trust", &req_lambda),
         Decision::Allow
     );
     assert_eq!(
-        evaluate_trust_policy(&single, "trust", &req_other, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        eval_trust_both(&single, "trust", &req_other),
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
-        evaluate_trust_policy(&single, "trust", &req_user, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        eval_trust_both(&single, "trust", &req_user),
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
-        evaluate_trust_policy(&multi, "trust", &req_events, &mut NoTrace),
+        eval_trust_both(&multi, "trust", &req_events),
         Decision::Allow
     );
     assert_eq!(
-        evaluate_trust_policy(&wildcard, "trust", &req_lambda, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        eval_trust_both(&wildcard, "trust", &req_lambda),
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
     assert_eq!(
-        evaluate_trust_policy(&wildcard_deny, "trust", &req_lambda, &mut NoTrace),
-        Decision::Deny(DenyReason::ExplicitDeny)
+        eval_trust_both(&wildcard_deny, "trust", &req_lambda),
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
     );
     assert_eq!(
-        evaluate_trust_policy(&wildcard, "trust", &req_user, &mut NoTrace),
+        eval_trust_both(&wildcard, "trust", &req_user),
         Decision::Allow
     );
     assert_eq!(
-        evaluate_trust_policy(&aws_only, "trust", &req_lambda, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        eval_trust_both(&aws_only, "trust", &req_lambda),
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 }
 
@@ -1431,13 +1465,10 @@ fn iam_passed_to_service_condition_and_lambda_actions_and_arns() {
     )
     .with_passed_to_service(Some("ec2.amazonaws.com"));
 
+    assert_eq!(eval_both(&effective, &allow_pass), Decision::Allow);
     assert_eq!(
-        evaluate(&effective, &allow_pass, &mut NoTrace),
-        Decision::Allow
-    );
-    assert_eq!(
-        evaluate(&effective, &deny_pass, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        eval_both(&effective, &deny_pass),
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 }
 
@@ -1685,7 +1716,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         let ok_req = RequestContext::new(&caller, action, gamja_arn, 1_700_000_000)
             .with_resource_tags(&ok_tags);
         assert_eq!(
-            evaluate(&eff, &ok_req, &mut NoTrace),
+            eval_both(&eff, &ok_req),
             Decision::Allow,
             "expected Allow for {aws_arn} <-> {gamja_arn}"
         );
@@ -1693,16 +1724,16 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         let bad_res_req = RequestContext::new(&caller, action, mismatch_arn, 1_700_000_000)
             .with_resource_tags(&ok_tags);
         assert_eq!(
-            evaluate(&eff, &bad_res_req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            eval_both(&eff, &bad_res_req),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "expected Deny for mismatched resource {mismatch_arn}"
         );
 
         let bad_cond_req = RequestContext::new(&caller, action, gamja_arn, 1_700_000_000)
             .with_resource_tags(&bad_tags);
         assert_eq!(
-            evaluate(&eff, &bad_cond_req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            eval_both(&eff, &bad_cond_req),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "expected Deny for mismatched ArnEquals/ArnLike {mismatch_arn}"
         );
     }
@@ -1727,7 +1758,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     .unwrap();
 
     assert_eq!(
-        evaluate(
+        eval_both(
             &explicit_eff,
             &RequestContext::new(
                 &caller,
@@ -1735,7 +1766,6 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
                 "arn:gamja:registry:us-east-1:root:repository/app",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
         Decision::Allow
     );
@@ -1745,12 +1775,11 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         "arn:gamja:registry:::repository/app",
     ] {
         assert_eq!(
-            evaluate(
+            eval_both(
                 &explicit_eff,
                 &RequestContext::new(&caller, "registry:Pull", isolated, 1_700_000_000),
-                &mut NoTrace,
             ),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "explicit ECR policy must reject {isolated}"
         );
     }
@@ -1784,7 +1813,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         let req = RequestContext::new(&caller, "registry:Pull", runtime_arn, 1_700_000_000)
             .with_resource_tags(&tags);
         assert_eq!(
-            evaluate(&legacy_eff, &req, &mut NoTrace),
+            eval_both(&legacy_eff, &req),
             Decision::Allow,
             "legacy registry policy must allow {runtime_arn}"
         );
@@ -1801,8 +1830,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     )
     .with_resource_tags(&wrong_tags);
     assert_eq!(
-        evaluate(&legacy_eff, &wrong_repo, &mut NoTrace),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        eval_both(&legacy_eff, &wrong_repo),
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Partial-empty registry patterns must NOT bypass region/account isolation.
@@ -1860,8 +1889,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     ] {
         let req = RequestContext::new(&caller, "registry:Pull", scoped_runtime_arn, 1_700_000_000);
         assert_eq!(
-            evaluate(&aws_unscoped_ecr_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            eval_both(&aws_unscoped_ecr_eff, &req),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "empty-scoped AWS ECR policy must reject {scoped_runtime_arn}"
         );
     }
@@ -1931,8 +1960,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     ] {
         let req = RequestContext::new(&caller, action, scoped_runtime_arn, 1_700_000_000);
         assert_eq!(
-            evaluate(&unscoped_non_repo_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            eval_both(&unscoped_non_repo_eff, &req),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "unscoped catalog/wildcard registry policy must reject {scoped_runtime_arn}"
         );
     }
@@ -2002,7 +2031,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     ] {
         let req = RequestContext::new(&caller, action, allowed_arn, 1_700_000_000);
         assert_eq!(
-            evaluate(&scoped_wildcard_eff, &req, &mut NoTrace),
+            eval_both(&scoped_wildcard_eff, &req),
             Decision::Allow,
             "explicitly scoped wildcard policy must allow {allowed_arn}"
         );
@@ -2013,8 +2042,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     ] {
         let req = RequestContext::new(&caller, "registry:Catalog", denied_arn, 1_700_000_000);
         assert_eq!(
-            evaluate(&scoped_wildcard_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ImplicitDeny),
+            eval_both(&scoped_wildcard_eff, &req),
+            Decision::Deny(DenyReason::IMPLICIT_DENY),
             "explicitly scoped wildcard policy must reject cross-scope {denied_arn}"
         );
     }
@@ -2036,7 +2065,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     })
     .unwrap();
     assert_eq!(
-        evaluate(
+        eval_both(
             &scoped_catalog_eff,
             &RequestContext::new(
                 &caller,
@@ -2044,12 +2073,11 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
                 "arn:gamja:registry:us-east-1:root:catalog",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
         Decision::Allow
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &scoped_catalog_eff,
             &RequestContext::new(
                 &caller,
@@ -2057,9 +2085,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
                 "arn:gamja:registry:us-west-2:root:catalog",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // 2b. Service-glob patterns match both canonical and AWS-wire service spellings, including in
@@ -2109,8 +2136,8 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
     ] {
         let req = RequestContext::new(&caller, "dynamodb:DeleteTable", denied_arn, 1_700_000_000);
         assert_eq!(
-            evaluate(&service_glob_deny_eff, &req, &mut NoTrace),
-            Decision::Deny(DenyReason::ExplicitDeny),
+            eval_both(&service_glob_deny_eff, &req),
+            Decision::Deny(DenyReason::EXPLICIT_DENY),
             "service-glob Deny (dynamo*) must explicitly deny {denied_arn}"
         );
     }
@@ -2121,7 +2148,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
         1_700_000_000,
     );
     assert_eq!(
-        evaluate(&service_glob_deny_eff, &allowed_dev, &mut NoTrace),
+        eval_both(&service_glob_deny_eff, &allowed_dev),
         Decision::Allow
     );
 
@@ -2190,7 +2217,7 @@ fn unified_service_alias_and_registry_scope_matching_across_resource_conditions_
             "arn:gamja:s3:::shared/file.txt",
             1_700_000_000,
         );
-        assert_eq!(evaluate(&eff, &req, &mut NoTrace), Decision::Allow);
+        assert_eq!(eval_both(&eff, &req), Decision::Allow);
     }
 }
 
@@ -2230,12 +2257,7 @@ fn builtin_peer_allows(role: &str, action: &str, resource: &str) -> bool {
         peer_node_id: Some("n1".into()),
     })
     .unwrap();
-    evaluate(
-        &set,
-        &RequestContext::new(&peer, action, resource, 100),
-        &mut NoTrace,
-    )
-    .is_allow()
+    eval_both(&set, &RequestContext::new(&peer, action, resource, 100)).is_allow()
 }
 
 #[test]
@@ -2448,7 +2470,7 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
 
     // AWS elasticache policy authorizes canonical kvstore requests.
     assert_eq!(
-        evaluate(
+        eval_both(
             &aws_set,
             &RequestContext::new(
                 &caller,
@@ -2456,12 +2478,11 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
                 "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
         Decision::Allow
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &aws_set,
             &RequestContext::new(
                 &caller,
@@ -2469,13 +2490,12 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
                 "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
         Decision::Allow
     );
     // Unrelated cluster or action is still implicitly denied.
     assert_eq!(
-        evaluate(
+        eval_both(
             &aws_set,
             &RequestContext::new(
                 &caller,
@@ -2483,14 +2503,13 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
                 "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
-        Decision::Deny(DenyReason::ImplicitDeny)
+        Decision::Deny(DenyReason::IMPLICIT_DENY)
     );
 
     // Canonical kvstore policy authorizes AWS elasticache requests, and explicit deny applies cross-alias.
     assert_eq!(
-        evaluate(
+        eval_both(
             &gamja_set,
             &RequestContext::new(
                 &caller,
@@ -2498,12 +2517,11 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
                 "arn:aws:elasticache:us-east-1:123456789012:cluster:prod",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
         Decision::Allow
     );
     assert_eq!(
-        evaluate(
+        eval_both(
             &gamja_set,
             &RequestContext::new(
                 &caller,
@@ -2511,8 +2529,7 @@ fn elasticache_and_kvstore_iam_policies_evaluate_bidirectionally() {
                 "arn:gamja:kvstore:us-east-1:123456789012:cluster:prod",
                 1_700_000_000,
             ),
-            &mut NoTrace,
         ),
-        Decision::Deny(DenyReason::ExplicitDeny)
+        Decision::Deny(DenyReason::EXPLICIT_DENY)
     );
 }

@@ -23,9 +23,13 @@ pub enum DynamoErrorCode {
     TransactionConflictException,
     IdempotentParameterMismatchException,
     ProvisionedThroughputExceededException,
+    ThrottlingException,
     AccessDeniedException,
     UnrecognizedClientException,
     InvalidSignatureException,
+    ExpiredIteratorException,
+    TrimmedDataAccessException,
+    LimitExceededException,
     InternalServerError,
 }
 
@@ -42,9 +46,13 @@ impl DynamoErrorCode {
             Self::ProvisionedThroughputExceededException => {
                 "ProvisionedThroughputExceededException"
             }
+            Self::ThrottlingException => "ThrottlingException",
             Self::AccessDeniedException => "AccessDeniedException",
             Self::UnrecognizedClientException => "UnrecognizedClientException",
             Self::InvalidSignatureException => "InvalidSignatureException",
+            Self::ExpiredIteratorException => "ExpiredIteratorException",
+            Self::TrimmedDataAccessException => "TrimmedDataAccessException",
+            Self::LimitExceededException => "LimitExceededException",
             Self::InternalServerError => "InternalServerError",
         }
     }
@@ -70,6 +78,7 @@ impl DynamoErrorCode {
     pub const fn http_status(self) -> StatusCode {
         match self {
             Self::InternalServerError => StatusCode::INTERNAL_SERVER_ERROR,
+            Self::ThrottlingException => StatusCode::TOO_MANY_REQUESTS,
             _ => StatusCode::BAD_REQUEST,
         }
     }
@@ -324,6 +333,23 @@ mod tests {
         assert_eq!(mapped.code, DynamoErrorCode::ValidationException);
         assert_eq!(mapped.code.http_status(), StatusCode::BAD_REQUEST);
         assert_eq!(mapped.message, "invalid filter: line 1 column 5");
+    }
+
+    #[test]
+    fn history_write_validation_and_resource_exhaustion_keep_distinct_wire_codes() {
+        let item = "item too large for a history-bearing write on this table: row-00";
+        let validation = DynamoErrorMapper::from_model_error(Error::InvalidArgument(item.into()));
+        assert_eq!(validation.code, DynamoErrorCode::ValidationException);
+        assert_eq!(validation.message, item);
+
+        for detail in ["raw write batch exceeds appended-page budget", "disk full"] {
+            let exhausted = DynamoErrorMapper::from_model_error(Error::resource_exhausted(detail));
+            assert_eq!(
+                exhausted.code,
+                DynamoErrorCode::ProvisionedThroughputExceededException
+            );
+            assert_eq!(exhausted.message, detail);
+        }
     }
 
     #[test]

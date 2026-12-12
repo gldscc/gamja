@@ -8,13 +8,17 @@
 
 mod alias;
 mod cleanup;
+mod dlq;
 mod esm;
 mod event_invoke_config;
+mod events;
 mod invoke;
 mod policy;
 mod version;
 
+pub use dlq::{FailureRouteOutcome, RecordInvocationInput};
 pub use event_invoke_config::EffectiveEventInvokeConfig;
+pub use events::{EsmBatchTracer, EsmEventInput, InvocationEventInput, TraceFailure};
 pub use invoke::{AsyncExecutionResult, InvokeInput, InvokeOutput, ResolvedAsyncTarget};
 
 use crate::{
@@ -54,10 +58,13 @@ const RECLAIM_ATTEMPTS: usize = 3;
 
 /// AWS Lambda operations for functions in one region.
 pub struct FunctionService<M, C, R> {
-    metadata: M,
+    metadata: Arc<M>,
     bundles: C,
     runtime: R,
     async_queue: Arc<dyn AsyncInvocationQueue>,
+    invocation_writer: crate::invocations::BoundedInvocationWriter,
+    event_publisher: Arc<dyn contracts::events::TraceEventPublisher>,
+    metrics: Arc<crate::metrics::FunctionMetrics>,
     policy: RuntimePolicyConfig,
     region: String,
     cleanup_cursor: tokio::sync::Mutex<Option<String>>,
@@ -66,6 +73,7 @@ pub struct FunctionService<M, C, R> {
 /// Code and settings of `$LATEST` or one published version.
 pub(crate) struct FunctionSnapshot {
     version: VersionRef,
+    pub(crate) instance_id: String,
     pub(crate) settings: FunctionSettings,
     code: CodeArtifact,
     revision_id: String,
@@ -73,25 +81,27 @@ pub(crate) struct FunctionSnapshot {
 }
 
 impl From<FunctionRecord> for FunctionSnapshot {
-    fn from(record: FunctionRecord) -> Self {
+    fn from(r: FunctionRecord) -> Self {
         Self {
             version: VersionRef::Latest,
-            settings: record.settings,
-            code: record.code,
-            revision_id: record.revision_id,
-            last_modified_ms: record.last_modified_ms,
+            instance_id: r.instance_id,
+            settings: r.settings,
+            code: r.code,
+            revision_id: r.revision_id,
+            last_modified_ms: r.last_modified_ms,
         }
     }
 }
 
 impl From<FunctionVersionRecord> for FunctionSnapshot {
-    fn from(record: FunctionVersionRecord) -> Self {
+    fn from(r: FunctionVersionRecord) -> Self {
         Self {
-            version: VersionRef::Published(record.version),
-            settings: record.settings,
-            code: record.code,
-            revision_id: record.revision_id,
-            last_modified_ms: record.last_modified_ms,
+            version: VersionRef::Published(r.version),
+            instance_id: r.function_instance_id,
+            settings: r.settings,
+            code: r.code,
+            revision_id: r.revision_id,
+            last_modified_ms: r.last_modified_ms,
         }
     }
 }
@@ -110,16 +120,7 @@ where
         runtime: R,
         async_queue: Arc<dyn AsyncInvocationQueue>,
     ) -> model::Result<Self> {
-        policy.validate()?;
-        Ok(Self {
-            metadata,
-            bundles,
-            runtime,
-            async_queue,
-            policy,
-            region: region.into(),
-            cleanup_cursor: Default::default(),
-        })
+        Self::build(region, policy, metadata, bundles, runtime, async_queue)
     }
 
     pub fn region(&self) -> &str {
@@ -195,6 +196,7 @@ where
         };
 
         let revision_id = crate::new_uuid_v4()?;
+        let instance_id = crate::new_uuid_v4()?;
         let mut record = FunctionRecord {
             code: CodeArtifact {
                 blob_key: code_blob_key(ns, &name, &revision_id),
@@ -209,6 +211,7 @@ where
             last_modified_ms: now_ms(),
             last_version: 0,
             published_revision_id: None,
+            instance_id,
         };
         record.apply_tags(tags)?;
         record.code = self.store_bundle(record.code.blob_key, bundle).await?;
@@ -311,6 +314,8 @@ where
             function_name: name.to_owned(),
             deleted_blob_keys: vec![replaced],
             versions: Vec::new(),
+            deleted_instance_id: None,
+            deleted_invocation_partition: None,
         })
         .await;
         if request.publish {
@@ -410,6 +415,11 @@ where
                     "Deletion of aliases is not currently supported. Use DeleteAlias.",
                 ));
             }
+        };
+        let _delete_guard = if version.is_none() {
+            Some(self.invocation_writer.begin_delete(ns, &target.name).await)
+        } else {
+            None
         };
         let deleted = self
             .metadata
@@ -516,41 +526,6 @@ where
             sha256_base64: meta.sha256_base64,
             code_size: meta.code_size,
         })
-    }
-
-    /// Remove a freshly written bundle if its metadata commit was rejected. After an ambiguous
-    /// failure the commit may have landed, so the bundle is kept.
-    async fn discard_if_rejected<T>(
-        &self,
-        result: FunctionResult<T>,
-        blob_key: String,
-    ) -> FunctionResult<T> {
-        if let Err(error) = &result
-            && error.is_definite_rejection()
-        {
-            self.reclaim(&[blob_key]).await;
-        }
-        result
-    }
-
-    /// Delete unreferenced bundles. The metadata commit already decided the request's outcome, so a
-    /// persistent failure is logged with the leaked keys rather than returned.
-    async fn reclaim(&self, blob_keys: &[String]) {
-        let mut attempt = 1;
-        while let Err(error) = self.bundles.delete_bundles(blob_keys).await {
-            if attempt == RECLAIM_ATTEMPTS {
-                model::log::error(
-                    "function",
-                    "unreferenced code bundles were not deleted",
-                    &[
-                        model::log::Field::str("blob_keys", &blob_keys.join(",")),
-                        model::log::Field::str("error", error.detail()),
-                    ],
-                );
-                return;
-            }
-            attempt += 1;
-        }
     }
 
     fn configuration(

@@ -2,7 +2,7 @@
 
 use crate::aws::error::{FunctionError, FunctionResult};
 use contracts::{
-    authz::{Arn, parse_arn},
+    authz::{Arn, Partition, parse_arn},
     sqs::{is_system_queue, parse_queue_arn},
 };
 use serde::{Deserialize, Serialize};
@@ -47,13 +47,33 @@ pub enum FunctionResponseType {
     ReportBatchItemFailures,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type")]
+pub enum EventSource {
+    #[default]
+    Sqs,
+    Schedule(Schedule),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Schedule {
+    pub expression: String,
+    pub timezone: String,
+    pub input: serde_json::Value,
+    pub flexible_time_window_minutes: u32,
+    pub start_ms: u64,
+    pub last_fired_ms: u64,
+}
+
 /// Persisted Event Source Mapping record keyed by `(namespace, uuid)`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSourceMappingRecord {
     pub uuid: String,
     pub namespace: String,
-    /// Canonical internal SQS queue ARN (`arn:gamja:sqs:{region}:{ns}:{queue}`).
+    /// Canonical internal event source ARN.
     pub event_source_arn: String,
+    #[serde(default)]
+    pub source: EventSource,
     /// Unqualified target function name.
     pub function_name: String,
     /// Optional qualifier (`"$LATEST"`, published version number, or alias name).
@@ -92,8 +112,13 @@ impl EventSourceMappingRecord {
         if target.region.is_empty() || target.to_gamja_arn() != expected.to_gamja_arn() {
             return Err(FunctionError::Service("corrupt stored FunctionArn".into()));
         }
-        let source = scoped_queue_arn(&self.event_source_arn, &target.region, &self.namespace)
+        let source = scoped_source_arn(&self.event_source_arn, &target.region, &self.namespace)
             .map_err(|_| FunctionError::Service("corrupt stored EventSourceArn".into()))?;
+        if (source.service == "scheduler") != matches!(self.source, EventSource::Schedule(_)) {
+            return Err(FunctionError::Service(
+                "corrupt stored event source type".into(),
+            ));
+        }
         Ok((source, target))
     }
 
@@ -113,22 +138,27 @@ impl EventSourceMappingRecord {
     }
 
     pub fn is_fifo_sqs(&self) -> bool {
-        self.event_source_arn.ends_with(".fifo")
+        matches!(self.source, EventSource::Sqs) && self.event_source_arn.ends_with(".fifo")
     }
 }
 
-/// An ESM source must be an ordinary SQS queue in the target's region and namespace.
-pub(crate) fn scoped_queue_arn(raw: &str, region: &str, namespace: &str) -> FunctionResult<Arn> {
-    let (arn_region, arn_ns, queue_name) = parse_queue_arn(raw).map_err(|_| {
-        FunctionError::invalid(
-            "Invalid EventSourceArn: only Gamja SQS queue ARNs (arn:{aws,gamja}:sqs:{region}:{account}:{queue}) are supported",
-        )
-    })?;
-    if arn_region != region || arn_ns != namespace {
+/// An ESM source must belong to the target's region and namespace.
+pub(crate) fn scoped_source_arn(raw: &str, region: &str, namespace: &str) -> FunctionResult<Arn> {
+    let arn = parse_arn(raw).map_err(|_| FunctionError::invalid("Invalid EventSourceArn"))?;
+    if arn.region != region || arn.namespace != namespace {
         return Err(FunctionError::invalid(
             "EventSourceArn must belong to the caller's region and namespace",
         ));
     }
+    if arn.service == "scheduler" && arn.partition == Partition::Gamja {
+        return Ok(arn);
+    }
+
+    let (arn_region, arn_ns, queue_name) = parse_queue_arn(raw).map_err(|_| {
+        FunctionError::invalid(
+            "Invalid EventSourceArn: expected a Gamja schedule ARN or SQS queue ARN",
+        )
+    })?;
     if is_system_queue(&arn_ns, &queue_name) {
         return Err(FunctionError::invalid(
             "EventSourceArn cannot reference an internal Gamja system queue",

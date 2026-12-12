@@ -11,9 +11,10 @@
 //! sessions are namespace-scoped until per-cluster binding lands (#1452).
 
 pub mod elasticache;
-mod elasticache_wire;
+pub(crate) mod elasticache_wire;
 pub mod native;
 
+use crate::executor::{ExecutorError, PlaneExecutors};
 use auth::{
     authz::AuthzRequest,
     http::{front_door::FrontDoorTransport, role_session::RoleSessionResolver},
@@ -26,10 +27,11 @@ use gateway_kit::{
         BodyByteBudget, BodyCollectError, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
         parse_content_length, request_id, serve_api_http, verified_peer, with_request_id_span,
     },
+    plane::{PlaneClass, PlaneIsolation, PlanePermit, PreAuthPermit},
     security::SecuritySyncTracker,
     sigv4::{
         GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput,
-        VerifiedSigV4Session,
+        VerificationFreshness, VerifiedSigV4Session,
     },
 };
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
@@ -38,22 +40,28 @@ use hyper::body::Incoming;
 use kvstore::KvstoreControlStore;
 use model::{Result, time::now_ms};
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
-};
+use tokio::{net::TcpListener, sync::watch};
 
 const ALLOWED_SIGV4_SERVICES: &[&str] = &["kvstore", "elasticache"];
 const MAX_CONTROL_BODY_BYTES: usize = 256 * 1024;
 const MAX_INFLIGHT_BODY_BYTES: usize = 4 * 1024 * 1024;
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Map mutating control-plane operations to live `consistent_read: true` verification
+/// (`VerificationFreshness::LiveControlPlane`) and read-only lookups to cached verification.
+pub(crate) const fn freshness_for_mutation(is_write: bool) -> VerificationFreshness {
+    if is_write {
+        VerificationFreshness::LiveControlPlane
+    } else {
+        VerificationFreshness::CachedDataPlane
+    }
+}
+
 /// Configuration parameters for [`ControlApiApp`].
 pub struct ControlApiConfig {
     pub region: String,
     pub role_claim: String,
     pub max_clock_skew_secs: u64,
-    pub max_active_requests: usize,
     pub default_tls_enabled: bool,
 }
 
@@ -101,7 +109,8 @@ pub struct ControlApiApp {
     sync_tracker: Arc<SecuritySyncTracker>,
     pub(crate) region: String,
     pub(crate) default_tls_enabled: bool,
-    active_limit: Arc<Semaphore>,
+    plane: Arc<PlaneIsolation>,
+    executors: Arc<PlaneExecutors>,
     body_budget: Arc<BodyByteBudget>,
 }
 
@@ -110,6 +119,8 @@ impl ControlApiApp {
         store: Arc<KvstoreControlStore>,
         authority: Arc<auth::Authority>,
         sync_tracker: Arc<SecuritySyncTracker>,
+        plane: Arc<PlaneIsolation>,
+        executors: Arc<PlaneExecutors>,
         cfg: ControlApiConfig,
     ) -> Arc<Self> {
         let sigv4 = GatewaySigV4Authorizer::new(
@@ -128,9 +139,26 @@ impl ControlApiApp {
             sync_tracker,
             region: cfg.region,
             default_tls_enabled: cfg.default_tls_enabled,
-            active_limit: Arc::new(Semaphore::new(cfg.max_active_requests.max(1))),
+            plane,
+            executors,
             body_budget: Arc::new(BodyByteBudget::new(MAX_INFLIGHT_BODY_BYTES)),
         })
+    }
+
+    /// Execute a blocking Control-Plane store operation on the dedicated Control executor
+    /// while keeping `permit` owned by the worker closure until the operation finishes.
+    pub(crate) async fn run_control_store<T, F>(
+        &self,
+        permit: PlanePermit,
+        f: F,
+    ) -> std::result::Result<(model::Result<T>, PlanePermit), ExecutorError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> model::Result<T> + Send + 'static,
+    {
+        self.executors
+            .run_with_permit(PlaneClass::Control, permit, f)
+            .await
     }
 
     pub async fn handle_http(
@@ -150,13 +178,18 @@ impl ControlApiApp {
                 self.sigv4
                     .resolve_edge_transport(peer_ip, principal.as_ref(), &parts.headers);
 
-            let Ok(_permit) = self.active_limit.try_acquire() else {
-                return native::json_error(
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "ServiceUnavailable",
-                    "gateway active request limit reached",
-                    &req_id,
-                );
+            let path = parts.uri.path();
+            let preauth = match self.plane.try_acquire_preauth() {
+                Ok(permit) => permit,
+                Err(rej) => {
+                    return crate::plane::http_preauth_rejection_response(
+                        path,
+                        &parts.method,
+                        &parts.headers,
+                        rej,
+                        &req_id,
+                    );
+                }
             };
 
             let declared_len = parse_content_length(&parts.headers);
@@ -173,7 +206,6 @@ impl ControlApiApp {
                 Err(err) => return map_body_collect_err(err, &req_id),
             };
 
-            let path = parts.uri.path();
             let req_ctx = ControlHttpRequest {
                 method: &parts.method,
                 path,
@@ -184,11 +216,11 @@ impl ControlApiApp {
                 req_id: &req_id,
             };
             if path == "/v1/kvstore/clusters" || path.starts_with("/v1/kvstore/clusters/") {
-                return native::handle_native(Arc::clone(&self), &req_ctx).await;
+                return native::handle_native(Arc::clone(&self), &req_ctx, preauth).await;
             }
 
             if path == "/" && parts.method == Method::POST {
-                return elasticache::handle_elasticache(Arc::clone(&self), &req_ctx).await;
+                return elasticache::handle_elasticache(Arc::clone(&self), &req_ctx, preauth).await;
             }
 
             native::json_error(
@@ -202,12 +234,15 @@ impl ControlApiApp {
     }
 
     /// Authenticate via SigV4 (`kvstore` / `elasticache`), or Bearer JWT when `allow_bearer` is true.
+    /// Returns `preauth` so callers can hand off to `PlaneClass::Control` only after auth completes.
     pub(crate) async fn authenticate(
         &self,
         req: &ControlHttpRequest<'_>,
         is_write: bool,
         allow_bearer: bool,
-    ) -> std::result::Result<ControlCaller, ControlAuthError> {
+        freshness: VerificationFreshness,
+        preauth: PreAuthPermit,
+    ) -> std::result::Result<(ControlCaller, PreAuthPermit), ControlAuthError> {
         let Some(auth_val) = req
             .headers
             .get(header::AUTHORIZATION)
@@ -223,12 +258,14 @@ impl ControlApiApp {
                 .strip_prefix("Bearer ")
                 .or_else(|| auth_val.strip_prefix("bearer "))
         {
-            return self.authenticate_bearer(jwt.trim(), is_write).await;
+            return self
+                .authenticate_bearer(jwt.trim(), is_write, freshness, preauth)
+                .await;
         }
 
         let session = self
             .sigv4
-            .verify_session_at(
+            .verify_session_at_with_freshness(
                 SigV4Request {
                     method: req.method.as_str(),
                     path: req.path,
@@ -238,17 +275,20 @@ impl ControlApiApp {
                 },
                 QuarantineMode::WriteOrConfiguredReads { is_write },
                 model::time::now_secs(),
+                freshness,
             )
             .await
             .map_err(map_sigv4_err)?;
-        Ok(ControlCaller::SigV4(Box::new(session)))
+        Ok((ControlCaller::SigV4(Box::new(session)), preauth))
     }
 
     async fn authenticate_bearer(
         &self,
         jwt: &str,
         is_write: bool,
-    ) -> std::result::Result<ControlCaller, ControlAuthError> {
+        freshness: VerificationFreshness,
+        mut preauth: PreAuthPermit,
+    ) -> std::result::Result<(ControlCaller, PreAuthPermit), ControlAuthError> {
         if self.sync_tracker.is_stale_configured(now_ms()) {
             return Err(ControlAuthError::Unavailable(
                 "security state synchronization is stale".into(),
@@ -273,58 +313,106 @@ impl ControlApiApp {
             .await
             .map_err(|_| ControlAuthError::Unauthenticated("invalid OIDC bearer token".into()))?;
         if is_write || self.authority.quarantine_blocks_reads() {
-            self.authority
-                .check_write_allowed(principal.arn(), principal.sub())
-                .map_err(|e| ControlAuthError::AccessDenied(e.to_string()))?;
+            match freshness {
+                VerificationFreshness::CachedDataPlane => {
+                    self.authority
+                        .check_write_allowed(principal.arn(), principal.sub())
+                        .map_err(|e| ControlAuthError::AccessDenied(e.to_string()))?;
+                }
+                VerificationFreshness::LiveControlPlane => {
+                    let authority = Arc::clone(&self.authority);
+                    let mut keys = principal.quarantine_keys();
+                    keys.push(principal.arn().to_owned());
+                    if let Some(sub) = principal.sub() {
+                        keys.push(sub.to_owned());
+                    }
+                    let now_secs = model::time::now_secs();
+                    let (quarantined_res, returned_preauth) = self
+                        .executors
+                        .run_with_permit(PlaneClass::Control, preauth, move || {
+                            let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+                            authority.check_quarantine_live(&refs, now_secs)
+                        })
+                        .await
+                        .map_err(|_| {
+                            ControlAuthError::Backend("live quarantine check worker failed".into())
+                        })?;
+                    preauth = returned_preauth;
+                    let quarantined =
+                        quarantined_res.map_err(|e| ControlAuthError::Backend(e.to_string()))?;
+                    if quarantined {
+                        return Err(ControlAuthError::AccessDenied(
+                            contracts::QUARANTINED_MSG.into(),
+                        ));
+                    }
+                }
+            }
         }
-        Ok(ControlCaller::Bearer(Box::new(principal)))
+        Ok((ControlCaller::Bearer(Box::new(principal)), preauth))
     }
 
-    /// Authorize canonical `kvstore:*` IAM action against `resource_arn`.
+    /// Authorize canonical `kvstore:*` IAM action against `resource_arn`, retaining `permit`
+    /// inside the blocking execution until authorization actually finishes.
     pub(crate) async fn authorize(
-        &self,
-        caller: &ControlCaller,
+        self: &Arc<Self>,
+        caller: ControlCaller,
         action: &str,
         resource_arn: String,
         transport: FrontDoorTransport,
-    ) -> std::result::Result<(), ControlAuthError> {
+        freshness: VerificationFreshness,
+        permit: PlanePermit,
+    ) -> std::result::Result<PlanePermit, ControlAuthError> {
         let request_id = model::log::current_request_id()
             .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
         match caller {
-            ControlCaller::SigV4(session) => self
-                .sigv4
-                .authorize_session(
-                    session,
-                    SigV4AuthzInput {
-                        action: action.to_owned(),
-                        resource_arn,
-                        transport,
-                        deny_message: "IAM policy denies requested KVStore operation",
-                        request_id,
-                        ..Default::default()
-                    },
-                )
-                .await
-                .map_err(map_sigv4_err),
-            ControlCaller::Bearer(principal) => {
-                let authorizer = Arc::clone(self.authority.authorizer());
-                let principal = (**principal).clone();
-                let action = action.to_owned();
-                let decision = tokio::task::spawn_blocking(move || {
-                    let eval = || {
-                        let mut req = AuthzRequest::new(&action, &resource_arn);
-                        req.source_ip = transport.source_ip;
-                        req.secure_transport = transport.secure_transport;
-                        req.request_id = request_id;
-                        authorizer.authorize(&principal, &req)
-                    };
-                    gateway_kit::with_blocking_request_id(request_id, eval)
+            ControlCaller::SigV4(session) => {
+                let app = Arc::clone(self);
+                let action_owned = action.to_owned();
+                let (res, permit) = tokio::spawn(async move {
+                    let res = app
+                        .sigv4
+                        .authorize_session_with_freshness(
+                            &session,
+                            SigV4AuthzInput {
+                                action: action_owned,
+                                resource_arn,
+                                transport,
+                                deny_message: "IAM policy denies requested KVStore operation",
+                                request_id,
+                                ..Default::default()
+                            },
+                            freshness,
+                        )
+                        .await;
+                    (res, permit)
                 })
                 .await
-                .map_err(|_| ControlAuthError::Backend("authorization worker failed".into()))?
-                .map_err(|e| ControlAuthError::Backend(e.to_string()))?;
+                .map_err(|_| ControlAuthError::Backend("authorization worker failed".into()))?;
+                res.map_err(map_sigv4_err)?;
+                Ok(permit)
+            }
+            ControlCaller::Bearer(principal) => {
+                let authorizer = Arc::clone(self.authority.authorizer());
+                let principal = *principal;
+                let action = action.to_owned();
+                let (decision_res, permit) = self
+                    .executors
+                    .run_with_permit(PlaneClass::Control, permit, move || {
+                        let eval = || {
+                            let mut req = AuthzRequest::new(&action, &resource_arn);
+                            req.source_ip = transport.source_ip;
+                            req.secure_transport = transport.secure_transport;
+                            req.request_id = request_id;
+                            authorizer.authorize_with_freshness(&principal, &req, freshness)
+                        };
+                        gateway_kit::with_blocking_request_id(request_id, eval)
+                    })
+                    .await
+                    .map_err(|_| ControlAuthError::Backend("authorization worker failed".into()))?;
+                let decision =
+                    decision_res.map_err(|e| ControlAuthError::Backend(e.to_string()))?;
                 if decision.is_allow() {
-                    Ok(())
+                    Ok(permit)
                 } else {
                     Err(ControlAuthError::AccessDenied(
                         "IAM policy denies requested KVStore operation".into(),

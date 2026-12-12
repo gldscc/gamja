@@ -15,6 +15,9 @@ mod payload;
 mod read;
 mod writer;
 
+pub(super) use admission::KvPageBudget;
+pub use writer::AppendedPageBudgetExceeded;
+
 /// RAII resource guard bound to an uncommitted KV transaction's commit boundary.
 ///
 /// The guard stays armed until [`CommitGuard::disarm`] is invoked after the authoritative

@@ -1,6 +1,9 @@
 //! Synchronous and asynchronous (`InvocationType=Event`) invocation.
 
-use super::{COMMIT_ATTEMPTS, FunctionService, FunctionSnapshot};
+use super::{
+    COMMIT_ATTEMPTS, FunctionService, FunctionSnapshot, InvocationEventInput,
+    RecordInvocationInput, TraceFailure,
+};
 use crate::{
     aws::{
         error::{FunctionError, FunctionResult},
@@ -13,10 +16,11 @@ use crate::{
         CodeBundleStore, FunctionErrorKind, FunctionMetadataStore, FunctionRuntime,
         InvocationOutcome, InvocationRequest,
     },
-    record::AsyncInvocationEnvelope,
+    record::{AsyncInvocationEnvelope, InvocationSource, InvocationStatus},
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
+use contracts::events::TraceEventType;
 use model::time::now_ms;
 use std::{
     fmt,
@@ -49,6 +53,7 @@ pub enum InvokeOutput {
 #[derive(Clone, Debug)]
 pub struct ResolvedAsyncTarget {
     pub function_arn: String,
+    pub function_instance_id: String,
     pub executed_version: String,
     pub role_arn: String,
     pub timeout_secs: u32,
@@ -66,6 +71,10 @@ where
     C: CodeBundleStore,
     R: FunctionRuntime,
 {
+    pub(crate) fn async_payload_limit(&self) -> usize {
+        MAX_ASYNC_PAYLOAD_BYTES.min(self.policy.max_payload_bytes)
+    }
+
     pub(crate) async fn invoke(
         &self,
         ns: &str,
@@ -73,7 +82,7 @@ where
         input: InvokeInput,
     ) -> FunctionResult<InvokeOutput> {
         let max_payload = if input.invocation_type == InvocationType::Event {
-            MAX_ASYNC_PAYLOAD_BYTES.min(self.policy.max_payload_bytes)
+            self.async_payload_limit()
         } else {
             self.policy.max_payload_bytes
         };
@@ -101,23 +110,9 @@ where
             return Ok(InvokeOutput::Validated);
         }
         if input.invocation_type == InvocationType::Event {
-            self.resolve(ns, target).await?;
-            let payload_str = std::str::from_utf8(&payload)
-                .map_err(|e| FunctionError::invalid(format!("Payload must be valid UTF-8: {e}")))?
-                .to_owned();
-            let envelope = AsyncInvocationEnvelope {
-                request_id: input.request_id.clone(),
-                namespace: ns.to_owned(),
-                function_name: target.name.clone(),
-                qualifier: target.qualifier.as_ref().map(ToString::to_string),
-                payload: payload_str,
-                enqueued_at_ms: now_ms(),
-                attempt: 0,
-            };
-            self.async_queue.enqueue(envelope).await?;
-            return Ok(InvokeOutput::Accepted {
-                request_id: input.request_id,
-            });
+            return self
+                .enqueue_event(ns, target, input.request_id, &payload)
+                .await;
         }
 
         let slot = self.runtime.acquire_slot()?;
@@ -125,6 +120,54 @@ where
         let input = InvokeInput { payload, ..input };
         self.execute_snapshot(slot, ns, target, snapshot, code_bytes, input)
             .await
+    }
+
+    async fn enqueue_event(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+        request_id: String,
+        payload: &[u8],
+    ) -> FunctionResult<InvokeOutput> {
+        let payload = std::str::from_utf8(payload)
+            .map_err(|e| FunctionError::invalid(format!("Payload must be valid UTF-8: {e}")))?
+            .to_owned();
+        let envelope = self
+            .prepare_async_event(ns, target, request_id.clone(), payload)
+            .await?;
+        self.async_queue.enqueue(envelope).await?;
+        Ok(InvokeOutput::Accepted { request_id })
+    }
+
+    pub(crate) async fn prepare_async_event(
+        &self,
+        ns: &str,
+        target: &FunctionTarget,
+        request_id: String,
+        payload: String,
+    ) -> FunctionResult<AsyncInvocationEnvelope> {
+        let snapshot = self.resolve(ns, target).await?;
+        Ok(AsyncInvocationEnvelope {
+            request_id,
+            namespace: ns.to_owned(),
+            function_name: target.name.clone(),
+            qualifier: target.qualifier.as_ref().map(ToString::to_string),
+            function_instance_id: Some(snapshot.instance_id),
+            payload,
+            enqueued_at_ms: now_ms(),
+            attempt: 0,
+            first_attempt_ms: None,
+            failure: None,
+        })
+    }
+
+    pub(crate) async fn dispatch_schedule_event(
+        &self,
+        mut envelope: AsyncInvocationEnvelope,
+    ) -> FunctionResult<()> {
+        envelope.enqueued_at_ms = now_ms();
+        let dedup_id = format!("schedule:{}", envelope.request_id);
+        self.async_queue.enqueue_by_id(envelope, &dedup_id).await
     }
 
     /// Invoke a previously resolved [`FunctionSnapshot`] so queue polling and handler execution
@@ -169,8 +212,23 @@ where
     ) -> FunctionResult<InvokeOutput> {
         let max_payload = self.policy.max_payload_bytes;
         let settings = snapshot.settings;
+        let instance_id = snapshot.instance_id;
         let qualifier = target.qualifier.as_ref().map(|q| q as &dyn fmt::Display);
-        let outcome = self
+        let started_ms = now_ms();
+        let started_at = Instant::now();
+        let req_id_for_record = input.request_id.clone();
+        let req_payload_for_record = input.payload.clone();
+        self.publish_invocation_event(InvocationEventInput {
+            event_type: TraceEventType::FunctionInvocationStarted,
+            namespace: ns,
+            function_name: &target.name,
+            request_id: &req_id_for_record,
+            duration_ms: None,
+            attempt: Some(1),
+            error_type: None,
+            payload: &req_payload_for_record,
+        });
+        let outcome = match self
             .runtime
             .invoke_with_slot(
                 slot,
@@ -194,9 +252,40 @@ where
                     deadline: Instant::now() + Duration::from_secs(settings.timeout_secs.into()),
                 },
             )
-            .await?;
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let duration_ms = started_at.elapsed().as_millis() as u64;
+                self.publish_invocation_event(InvocationEventInput {
+                    event_type: TraceEventType::FunctionInvocationFailed,
+                    namespace: ns,
+                    function_name: &target.name,
+                    request_id: &req_id_for_record,
+                    duration_ms: Some(duration_ms),
+                    attempt: Some(1),
+                    error_type: Some(TraceFailure::RuntimeError),
+                    payload: &req_payload_for_record,
+                });
+                self.record_invocation(RecordInvocationInput {
+                    namespace: ns,
+                    function_name: &target.name,
+                    function_instance_id: &instance_id,
+                    request_id: &req_id_for_record,
+                    started_ms,
+                    duration_ms,
+                    status: InvocationStatus::Failed,
+                    attempts: 1,
+                    source: InvocationSource::Sync,
+                    error_type: Some(err.code().to_owned()),
+                    payload: &req_payload_for_record,
+                });
+                return Err(err);
+            }
+        };
 
-        let (payload, function_error) = if outcome.payload.len() > max_payload {
+        let response_too_large = outcome.payload.len() > max_payload;
+        let (payload, function_error) = if response_too_large {
             let body = serde_json::json!({
                 "errorType": "Function.ResponseSizeTooLarge",
                 "errorMessage": format!(
@@ -207,6 +296,48 @@ where
         } else {
             (outcome.payload, outcome.function_error)
         };
+        let (status, error_type, trace_type) = match function_error {
+            None => (
+                InvocationStatus::Succeeded,
+                None,
+                TraceEventType::FunctionInvocationSucceeded,
+            ),
+            Some(kind) => (
+                InvocationStatus::Failed,
+                Some(extract_error_type(&payload, kind.as_str())),
+                TraceEventType::FunctionInvocationFailed,
+            ),
+        };
+        let duration_ms = started_at.elapsed().as_millis() as u64;
+        self.publish_invocation_event(InvocationEventInput {
+            event_type: trace_type,
+            namespace: ns,
+            function_name: &target.name,
+            request_id: &req_id_for_record,
+            duration_ms: Some(duration_ms),
+            attempt: Some(1),
+            error_type: function_error.map(|kind| {
+                if response_too_large {
+                    TraceFailure::ResponseSizeTooLarge
+                } else {
+                    TraceFailure::from(kind)
+                }
+            }),
+            payload: &req_payload_for_record,
+        });
+        self.record_invocation(RecordInvocationInput {
+            namespace: ns,
+            function_name: &target.name,
+            function_instance_id: &instance_id,
+            request_id: &req_id_for_record,
+            started_ms,
+            duration_ms,
+            status,
+            attempts: 1,
+            source: InvocationSource::Sync,
+            error_type,
+            payload: &req_payload_for_record,
+        });
         Ok(InvokeOutput::Completed {
             payload,
             executed_version: outcome.executed_version,
@@ -230,6 +361,7 @@ where
         Ok(ResolvedAsyncTarget {
             function_arn: function_arn(&self.region, &envelope.namespace, &target.name, qualifier)
                 .to_aws_arn(),
+            function_instance_id: snapshot.instance_id,
             executed_version: snapshot.version.to_string(),
             role_arn: snapshot.settings.role_arn,
             timeout_secs: snapshot.settings.timeout_secs,
@@ -250,6 +382,7 @@ where
             function_arn(&self.region, &envelope.namespace, &target.name, qualifier).to_aws_arn();
         let resolved = ResolvedAsyncTarget {
             function_arn: function_arn.clone(),
+            function_instance_id: snapshot.instance_id,
             executed_version: snapshot.version.to_string(),
             role_arn: settings.role_arn.clone(),
             timeout_secs: settings.timeout_secs,
@@ -325,4 +458,16 @@ fn log_tail(log: &str) -> &str {
         start += 1;
     }
     &log[start..]
+}
+
+fn extract_error_type(payload: &[u8], fallback: &str) -> String {
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|v| {
+            v.get("errorType")
+                .and_then(|t| t.as_str())
+                .map(str::to_owned)
+        })
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.to_owned())
 }

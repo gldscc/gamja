@@ -32,6 +32,35 @@ use std::{
 const SHARD_COUNT: usize = 4;
 const EXPECTED_BASE_ROWS: usize = 1 + Kind::ALL.len() * COUNTER_STRIPES;
 
+#[tokio::test]
+async fn readonly_master_load_distinguishes_missing_from_corrupt() -> Result<()> {
+    let table = Arc::new(ShardedMemTable::default());
+    let store = AuthTable::new(
+        table.into_client(),
+        crate::table_store::AuthTableKind::Sessions,
+    );
+    let limits = AuthSessionLimits::default();
+
+    assert!(matches!(
+        load_readonly(store.clone(), limits).await,
+        Err(LoadReadonlyError::NotInitialized)
+    ));
+
+    store.apply_with_counters(
+        &[],
+        &[AuthRecordMutation::put(
+            MASTER,
+            RecordCondition::Missing,
+            vec![0; 40],
+        )],
+    )?;
+    assert!(matches!(
+        load_readonly(store, limits).await,
+        Err(LoadReadonlyError::Other(Error::Corruption(_)))
+    ));
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InjectedTransactFault {
     None,

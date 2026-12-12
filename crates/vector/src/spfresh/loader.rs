@@ -2,50 +2,17 @@
 
 #![forbid(unsafe_code)]
 
-use std::{cell::RefCell, collections::VecDeque, mem::size_of, sync::Arc};
+use std::{cell::RefCell, collections::VecDeque, sync::Arc};
 
 use model::{IntHashMap, int_hash_map_with_capacity};
 
 use super::{CentroidDirectory, PostingListId, VectorRecordId, list::PostingList};
-use crate::{Error, Result, fastscan::FastScanBlock32};
+use crate::{Error, Result};
 
 /// Default upper bound on posting lists retained simultaneously by one [`PostingListLoader`].
 pub const DEFAULT_MAX_CACHED_LISTS: usize = 256;
 /// Default heap byte budget retained simultaneously by one [`PostingListLoader`] (64 MiB).
 pub const DEFAULT_MAX_CACHED_BYTES: usize = 64 * 1024 * 1024;
-
-/// Conservative heap byte estimate for a loaded [`PostingList`].
-pub fn posting_list_heap_bytes(list: &PostingList) -> usize {
-    size_of::<PostingList>()
-        .saturating_add(list.centroid.capacity().saturating_mul(size_of::<f32>()))
-        .saturating_add(
-            list.record_ids
-                .capacity()
-                .saturating_mul(size_of::<VectorRecordId>()),
-        )
-        .saturating_add(
-            list.slot_meta
-                .record_versions
-                .capacity()
-                .saturating_mul(size_of::<u64>()),
-        )
-        .saturating_add(
-            list.slot_meta
-                .pk_hashes
-                .capacity()
-                .saturating_mul(size_of::<u64>()),
-        )
-        .saturating_add(
-            list.packed_fastscan
-                .capacity()
-                .saturating_mul(size_of::<FastScanBlock32>()),
-        )
-        .saturating_add(list.rabitq4_metas.capacity())
-        .saturating_add(list.rabitq1_codes.capacity())
-        .saturating_add(list.std_codes.capacity())
-        .saturating_add(list.std_metas.capacity())
-        .saturating_add(list.raw_vecs.capacity())
-}
 
 struct BoundedPostingCache {
     entries: IntHashMap<PostingListId, (Arc<PostingList>, usize)>,
@@ -75,7 +42,7 @@ impl BoundedPostingCache {
         if self.max_entries == 0 || self.max_bytes == 0 {
             return;
         }
-        let weight = posting_list_heap_bytes(&list);
+        let weight = list.estimated_heap_bytes();
         if let Some((_, prev_bytes)) = self.entries.remove(&list_id) {
             self.used_bytes = self.used_bytes.saturating_sub(prev_bytes);
             if let Some(pos) = self.order.iter().position(|&id| id == list_id) {
@@ -279,7 +246,7 @@ mod tests {
         let l1 = sample_list(1);
         let l2 = sample_list(2);
         let l3 = sample_list(3);
-        let single_bytes = posting_list_heap_bytes(&l1);
+        let single_bytes = l1.estimated_heap_bytes();
         assert!(single_bytes > 0);
 
         // 1. Entry budget strictly caps retained entries at 2 and reloads evicted list on rerank.
@@ -321,5 +288,42 @@ mod tests {
         let _ = tiny.load(1).unwrap();
         assert_eq!(tiny.cached_len(), 0);
         assert_eq!(tiny.cached_bytes(), 0);
+    }
+
+    #[test]
+    fn loader_budget_accounts_for_nested_fastscan_and_rabitq1_allocations() {
+        let dim = 256;
+        let cfg = SpfreshConfig::new(dim, DistanceMetric::L2, QuantizerKind::RaBitQ4);
+        let mut list = PostingList::new(&cfg, 42, 1, vec![0.0; dim]);
+        let mut scratch = PostingListAppendScratch::default();
+        for i in 0..64u64 {
+            let v: Vec<f32> = (0..dim).map(|d| ((i as usize + d) % 13) as f32).collect();
+            list.append_vector_with_scratch(i + 1, 1, i, &v, &mut scratch)
+                .expect("append");
+        }
+        let nested_fastscan_bytes: usize = list
+            .packed_fastscan
+            .iter()
+            .map(crate::fastscan::FastScanBlock32::heap_bytes)
+            .sum();
+        assert_eq!(nested_fastscan_bytes, 2 * 4096);
+        assert!(list.rabitq1_codes.capacity() >= 64 * (dim / 8));
+
+        let full_weight = list.estimated_heap_bytes();
+        let without_nested = full_weight - nested_fastscan_bytes;
+        let list = Arc::new(list);
+
+        // Loader with exact canonical budget caches the list with the canonical weight.
+        let loader = PostingListLoader::with_budget(dim, 8, full_weight, |_| Ok(Arc::clone(&list)));
+        let _ = loader.load(42).expect("load");
+        assert_eq!(loader.cached_len(), 1);
+        assert_eq!(loader.cached_bytes(), full_weight);
+
+        // Loader with a budget that only covers the outer header (pre-fix bug) refuses to cache it.
+        let header_only_loader =
+            PostingListLoader::with_budget(dim, 8, without_nested, |_| Ok(Arc::clone(&list)));
+        let _ = header_only_loader.load(42).expect("load");
+        assert_eq!(header_only_loader.cached_len(), 0);
+        assert_eq!(header_only_loader.cached_bytes(), 0);
     }
 }

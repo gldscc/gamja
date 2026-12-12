@@ -42,12 +42,12 @@ reason = "Use transport::http_client (hyper + rustls) instead of reqwest to keep
 
 [[bans.deny]]
 crate = "percent-encoding"
-wrappers = ["axum", "dav-server", "form_urlencoded", "pingora-core", "tonic", "url"]
+wrappers = ["aws-runtime", "aws-sigv4", "aws-smithy-http", "axum", "dav-server", "form_urlencoded", "kube-client", "kube-core", "pingora-core", "tonic", "tower-http", "url"]
 reason = "Use model::encoding in Gamja crates instead of adding direct percent-encoding dependencies."
 
 [[bans.deny]]
 crate = "hex"
-wrappers = ["pingora-cache"]
+wrappers = ["aws-sigv4", "pingora-cache"]
 reason = "Use model::hex SSOT instead"
 
 [[bans.deny]]

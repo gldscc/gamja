@@ -224,17 +224,7 @@ pub struct AuditLog {
 
 impl From<AuditLogWire> for AuditLog {
     fn from(wire: AuditLogWire) -> Self {
-        let mut log = Self {
-            entries: wire.entries,
-            checkpoint: wire.checkpoint,
-            next_seq: wire.next_seq,
-            head_hash: wire.head_hash,
-            max_entries: wire.max_entries.max(1),
-            chain_valid: false,
-            last_verified_seq: 0,
-        };
-        log.recompute_incremental_state();
-        log
+        Self::restore(wire).0
     }
 }
 
@@ -276,31 +266,42 @@ impl AuditLog {
         checkpoint: AuditCheckpoint,
         max_entries: usize,
     ) -> Self {
-        let entries = VecDeque::from(entries);
-        let next_seq = entries.back().map_or(1, |e| e.seq.saturating_add(1));
-        let head_hash = entries.back().map(|e| e.entry_hash.clone());
-        let mut log = Self {
-            entries,
+        Self::from_persisted_with_status(entries, checkpoint, max_entries).0
+    }
+
+    pub(crate) fn from_persisted_with_status(
+        entries: Vec<AuditEntry>,
+        checkpoint: AuditCheckpoint,
+        max_entries: usize,
+    ) -> (Self, Result<(), AuditIntegrityError>) {
+        Self::restore(AuditLogWire {
+            next_seq: entries.last().map_or(1, |e| e.seq.saturating_add(1)),
+            head_hash: entries.last().map(|e| e.entry_hash.clone()),
+            entries: entries.into(),
             checkpoint,
-            next_seq,
-            head_hash,
-            max_entries: max_entries.max(1),
+            max_entries,
+        })
+    }
+
+    // Infallible constructors retain the full invalid log for inspection.
+    // Engine recovery also needs the first error, before any prefix is evicted.
+    fn restore(wire: AuditLogWire) -> (Self, Result<(), AuditIntegrityError>) {
+        let mut log = Self {
+            entries: wire.entries,
+            checkpoint: wire.checkpoint,
+            next_seq: wire.next_seq,
+            head_hash: wire.head_hash,
+            max_entries: wire.max_entries.max(1),
             chain_valid: false,
             last_verified_seq: 0,
         };
-        log.recompute_incremental_state();
-        log
-    }
-
-    fn recompute_incremental_state(&mut self) {
-        if self.verify_chain().is_ok() {
-            self.chain_valid = true;
-            self.last_verified_seq = self.head_seq().unwrap_or(0);
-            self.evict_to(self.max_entries);
-        } else {
-            self.chain_valid = false;
-            self.last_verified_seq = 0;
+        let status = log.verify_chain();
+        if status.is_ok() {
+            log.chain_valid = true;
+            log.last_verified_seq = log.head_seq().unwrap_or(0);
+            log.evict_to(log.max_entries);
         }
+        (log, status)
     }
 
     pub fn entries(&self) -> &VecDeque<AuditEntry> {

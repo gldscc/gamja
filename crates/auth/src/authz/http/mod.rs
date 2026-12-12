@@ -1,5 +1,6 @@
 //! HTTP admin and introspection route dispatcher for `/auth/v1/authz/*`.
 
+pub mod denials;
 pub mod ops;
 mod types;
 

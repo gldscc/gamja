@@ -2,120 +2,114 @@
 
 use super::{
     ast::{AttrPath, PathSegment},
-    eval::resolve_path,
+    parser,
 };
 use contracts::table::{AttributeValue, Item};
 use model::{Error, Result};
-use std::collections::BTreeMap;
+use std::{borrow::Borrow, collections::BTreeMap};
+
+const PROJECTION_OVERLAP: &str = "two document paths overlap in a single projection expression";
+
+/// Compiled `ProjectionExpression` with lexicographically sorted, disjoint paths.
+#[derive(Clone, Debug)]
+pub struct CompiledProjection {
+    paths: Vec<AttrPath>,
+}
+
+impl CompiledProjection {
+    /// Resolves aliases and rejects overlapping paths before reading any item.
+    pub fn compile(projection_expr: &str, names: &BTreeMap<String, String>) -> Result<Self> {
+        let mut paths = parser::parse_projection(projection_expr, names)?;
+        sort_disjoint_paths(&mut paths, PROJECTION_OVERLAP)?;
+        Ok(Self { paths })
+    }
+
+    /// Applies the projection to `item`, returning a sparse `Item`.
+    pub fn apply(&self, item: &Item) -> Result<Item> {
+        Ok(project_map(item, &self.paths, 0))
+    }
+}
 
 /// Extracts only the projected paths from `item`, preserving map hierarchy and list order.
 pub fn apply_projection(item: &Item, paths: &[AttrPath]) -> Result<Item> {
-    apply_projection_iter(item, paths.iter())
+    apply_uncompiled_projection(item, paths.iter())
 }
 
 /// Extracts only the projected path references from `item` without cloning `AttrPath` values.
 pub fn apply_projection_refs(item: &Item, paths: &[&AttrPath]) -> Result<Item> {
-    apply_projection_iter(item, paths.iter().copied())
+    apply_uncompiled_projection(item, paths.iter().copied())
 }
 
-fn apply_projection_iter<'a>(
+fn apply_uncompiled_projection<'a>(
     item: &Item,
-    paths: impl IntoIterator<Item = &'a AttrPath>,
+    paths: impl Iterator<Item = &'a AttrPath>,
 ) -> Result<Item> {
-    let mut root = BTreeMap::new();
-    for path in paths {
-        if let Some(val) = resolve_path(item, path) {
-            insert_projected_top(&mut root, &path.0, val)?;
-        }
-    }
-    Ok(root
-        .into_iter()
-        .map(|(k, node)| (k, node.into_attr()))
-        .collect())
+    let mut paths: Vec<_> = paths.filter(|path| path.top_attr().is_some()).collect();
+    sort_disjoint_paths(&mut paths, PROJECTION_OVERLAP)?;
+    Ok(project_map(item, &paths, 0))
 }
 
-enum ProjectedNode {
-    Map(BTreeMap<String, ProjectedNode>),
-    List(BTreeMap<usize, ProjectedNode>),
-    Leaf(AttributeValue),
-}
-
-impl ProjectedNode {
-    fn new_container(next: &PathSegment) -> Self {
-        match next {
-            PathSegment::Attr(_) => Self::Map(BTreeMap::new()),
-            PathSegment::Index(_) => Self::List(BTreeMap::new()),
-        }
-    }
-
-    fn into_attr(self) -> AttributeValue {
-        match self {
-            Self::Map(m) => {
-                AttributeValue::M(m.into_iter().map(|(k, v)| (k, v.into_attr())).collect())
-            }
-            Self::List(l) => AttributeValue::L(l.into_values().map(Self::into_attr).collect()),
-            Self::Leaf(v) => v,
-        }
-    }
-}
-
-fn insert_projected_top(
-    target: &mut BTreeMap<String, ProjectedNode>,
-    segments: &[PathSegment],
-    val: &AttributeValue,
+pub(crate) fn sort_disjoint_paths<P: Borrow<AttrPath>>(
+    paths: &mut [P],
+    overlap_message: &'static str,
 ) -> Result<()> {
-    let Some((first, rest)) = segments.split_first() else {
-        return Ok(());
-    };
-    let PathSegment::Attr(name) = first else {
-        return Err(Error::InvalidArgument(
-            "projected path must begin with an attribute name".into(),
-        ));
-    };
-    if rest.is_empty() {
-        target.insert(name.clone(), ProjectedNode::Leaf(val.clone()));
-        return Ok(());
+    paths.sort_unstable_by(|a, b| a.borrow().0.cmp(&b.borrow().0));
+    // A path precedes its descendants, which immediately follow it as a group.
+    if paths
+        .windows(2)
+        .any(|pair| pair[0].borrow().overlaps(pair[1].borrow()))
+    {
+        return Err(Error::InvalidArgument(overlap_message.into()));
     }
-    let slot = target
-        .entry(name.clone())
-        .or_insert_with(|| ProjectedNode::new_container(&rest[0]));
-    insert_projected_node(slot, rest, val)
+    Ok(())
 }
 
-fn insert_projected_node(
-    target: &mut ProjectedNode,
-    segments: &[PathSegment],
-    val: &AttributeValue,
-) -> Result<()> {
-    let Some((first, rest)) = segments.split_first() else {
-        *target = ProjectedNode::Leaf(val.clone());
-        return Ok(());
-    };
-    match (target, first) {
-        (ProjectedNode::Map(map), PathSegment::Attr(name)) => {
-            if rest.is_empty() {
-                map.insert(name.clone(), ProjectedNode::Leaf(val.clone()));
-                Ok(())
-            } else {
-                let slot = map
-                    .entry(name.clone())
-                    .or_insert_with(|| ProjectedNode::new_container(&rest[0]));
-                insert_projected_node(slot, rest, val)
-            }
+fn paths_by_segment<P: Borrow<AttrPath>>(
+    paths: &[P],
+    depth: usize,
+) -> impl Iterator<Item = (&PathSegment, &[P])> {
+    paths
+        .chunk_by(move |a, b| a.borrow().0[depth] == b.borrow().0[depth])
+        .map(move |group| (&group[0].borrow().0[depth], group))
+}
+
+fn project_map<P: Borrow<AttrPath>>(map: &Item, paths: &[P], depth: usize) -> Item {
+    paths_by_segment(paths, depth)
+        .filter_map(|(segment, group)| {
+            let PathSegment::Attr(name) = segment else {
+                return None;
+            };
+            let value = project_value(map.get(name)?, group, depth + 1)?;
+            Some((name.clone(), value))
+        })
+        .collect()
+}
+
+fn project_value<P: Borrow<AttrPath>>(
+    value: &AttributeValue,
+    paths: &[P],
+    depth: usize,
+) -> Option<AttributeValue> {
+    if paths[0].borrow().0.len() == depth {
+        return Some(value.clone());
+    }
+
+    match value {
+        AttributeValue::M(map) => {
+            let projected = project_map(map, paths, depth);
+            (!projected.is_empty()).then_some(AttributeValue::M(projected))
         }
-        (ProjectedNode::List(list), PathSegment::Index(idx)) => {
-            if rest.is_empty() {
-                list.insert(*idx, ProjectedNode::Leaf(val.clone()));
-                Ok(())
-            } else {
-                let slot = list
-                    .entry(*idx)
-                    .or_insert_with(|| ProjectedNode::new_container(&rest[0]));
-                insert_projected_node(slot, rest, val)
-            }
+        AttributeValue::L(list) => {
+            let projected: Vec<_> = paths_by_segment(paths, depth)
+                .filter_map(|(segment, group)| {
+                    let PathSegment::Index(index) = segment else {
+                        return None;
+                    };
+                    project_value(list.get(*index)?, group, depth + 1)
+                })
+                .collect();
+            (!projected.is_empty()).then_some(AttributeValue::L(projected))
         }
-        _ => Err(Error::InvalidArgument(
-            "conflicting path types in projection expression".into(),
-        )),
+        _ => None,
     }
 }

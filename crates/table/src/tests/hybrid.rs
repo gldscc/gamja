@@ -2,7 +2,7 @@ use crate::{
     engine::{TableEngine, hybrid::codec::ColdSparseManifest},
     keys,
     test_support::{
-        del, hybrid_req, hybrid_schema, make_hybrid_item, put, temp_store, tkey, vec_req,
+        del, get, hybrid_req, hybrid_schema, make_hybrid_item, put, temp_store, tkey, vec_req,
     },
     workers::SpfreshMaintainer,
 };
@@ -330,7 +330,7 @@ fn hybrid_atomic_crud_cjk_sv_multivec_and_reopen_durability() -> Result<()> {
 #[test]
 fn payload_optimizer_zero_hydration_and_scratch_reuse() -> Result<()> {
     let (_dir, store) = temp_store("zero-hyd.img", 64 << 20)?;
-    let e = TableEngine::new_for_test(store.clone());
+    let e = TableEngine::new_for_test(store);
     let tid = TableId(703);
     e.create_table(&hybrid_schema(tid, "opt-hyd"))?;
     seed_haystack(&e, tid, 350, "z", 0.02)?;
@@ -398,12 +398,9 @@ fn payload_optimizer_zero_hydration_and_scratch_reuse() -> Result<()> {
         ),
     ] {
         let _ = e.hybrid_query(&mk_hyb(tid, d, sp, cat, fus, false))?;
-        let (h0, s0) = (
-            e.atomic_vector_perf_metrics().item_hydration_reads(),
-            store.telemetry().reads,
-        );
+        // Both modes check row visibility. Only the payload path counts as hydration.
+        let h0 = e.atomic_vector_perf_metrics().item_hydration_reads();
         let no_it = e.hybrid_query(&mk_hyb(tid, d, sp, cat, fus, false))?;
-        let s_no = store.telemetry().reads - s0;
         assert_eq!(
             (
                 e.atomic_vector_perf_metrics().item_hydration_reads(),
@@ -412,20 +409,17 @@ fn payload_optimizer_zero_hydration_and_scratch_reuse() -> Result<()> {
             (h0, exp)
         );
         assert!(!no_it.items.is_empty() && no_it.items.iter().all(|h| h.item.is_none()));
-        let (h1, s1) = (
-            e.atomic_vector_perf_metrics().item_hydration_reads(),
-            store.telemetry().reads,
-        );
         let yes_it = e.hybrid_query(&mk_hyb(tid, d, sp, cat, fus, true))?;
         assert_eq!(yes_it.items.len(), no_it.items.len());
         assert_eq!(
-            e.atomic_vector_perf_metrics().item_hydration_reads() - h1,
+            e.atomic_vector_perf_metrics().item_hydration_reads() - h0,
             yes_it.items.len() as u64
         );
-        assert!(
-            yes_it.items.iter().all(|h| h.item.is_some())
-                && store.telemetry().reads - s1 >= s_no + yes_it.items.len() as u64
-        );
+        for (key_only, hydrated) in no_it.items.iter().zip(&yes_it.items) {
+            assert_eq!(key_only.key, hydrated.key);
+            let expected = get(&e, tid, key_only.key.clone(), false)?.expect("seeded row exists");
+            assert_eq!(hydrated.item.as_ref(), Some(&expected));
+        }
     }
 
     for filt in [false, true] {

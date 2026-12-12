@@ -164,6 +164,13 @@ macro_rules! register_controller_commands {
             $( $rest )*
         )
     };
+    (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident (boxed), optional), $( $rest:tt )*) => {
+        register_controller_commands!(
+            @match_audit $target;
+            [ $( $acc )* Self::$variant(payload) => payload.audit.is_some(), ]
+            $( $rest )*
+        )
+    };
     (@match_audit $target:expr; [ $( $acc:tt )* ] ($variant:ident, none), $( $rest:tt )*) => {
         register_controller_commands!(
             @match_audit $target;
@@ -237,12 +244,17 @@ register_controller_commands! {
     },
     Tables => {
         CreateTable => ("create_table", optional),
+        UpdateTableSchema => ("update_table_schema", none),
+        CompleteTableSchemaPublication => ("complete_table_schema_publication", none),
         DeleteTable => ("delete_table", optional),
         BeginTableSplit => ("begin_table_split", none),
         AbortTableSplit => ("abort_table_split", none),
         CompleteTableSplit => ("complete_table_split", none),
         FlipPartitionDirectory => ("flip_partition_directory", optional),
         ReservePlatformTableIds => ("reserve_platform_table_ids", optional),
+        CreateGenerationTable(boxed) => ("create_generation_table", optional),
+        SwapTableGeneration => ("swap_table_generation", optional),
+        DropGenerationTable => ("drop_generation_table", optional),
     },
     Ops => {
         RecordOutboxEvent => ("record_outbox_event", none),

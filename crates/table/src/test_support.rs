@@ -1,7 +1,7 @@
 use crate::engine::TableEngine;
 use branch::{
     codec::encode_ref,
-    keys::{branch_meta_key, branch_pin_key},
+    keys::{HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, branch_meta_key, branch_pin_key},
 };
 use contracts::{
     branch::{BranchId, BranchRef, BranchScope, BranchStatus},
@@ -64,6 +64,8 @@ pub fn simple_schema(id: TableId, name: &str, pk_name: &str, with_sk: bool) -> T
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -75,6 +77,8 @@ pub fn full_schema(
     nlist: u16,
 ) -> TableSchema {
     let mut s = simple_schema(id, name, "pk", true);
+    // A full schema fixture can be installed on multiple replicas of the same table.
+    s.incarnation = contracts::table::allocate_table_incarnation();
     s.lsis = vec![
         LocalSecondaryIndex {
             name: "by-ts".into(),
@@ -378,6 +382,11 @@ pub fn create_branch_meta(
 ) -> BranchId {
     let bid = BranchId::parse(name).expect("valid branch id");
     let parent_branch = parent.map(|p| BranchId::parse(p).expect("valid parent id"));
+    let stamp_marker = store
+        .snapshot()
+        .ok()
+        .and_then(|snap| branch::should_stamp_ready_marker(&snap).ok())
+        .unwrap_or(false);
     store
         .transaction_wait(Duration::from_secs(5), |tx| {
             let base_generation = base_gen.unwrap_or_else(|| tx.generation());
@@ -396,6 +405,9 @@ pub fn create_branch_meta(
                 &branch_pin_key(base_generation, &bid),
                 &base_generation.to_be_bytes(),
             )?;
+            if stamp_marker {
+                tx.put(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
+            }
             Ok(())
         })
         .expect("create branch meta");

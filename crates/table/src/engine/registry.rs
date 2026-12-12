@@ -1,6 +1,7 @@
 //! Lock-free `ArcSwap`-backed CoW registries and cache-line-padded write-lock shards.
 
 use crate::engine::{
+    branch_search::BranchDeltaCache,
     hybrid::cache::{MultiVectorIndexCache, PayloadIndexCache, SparseIndexCache},
     vector_search,
     vector_tiering::VectorPerfMetricsSnapshot,
@@ -10,7 +11,7 @@ use contracts::table::TableId;
 use parking_lot::Mutex;
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::{borrow::Borrow, collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, sync::Arc};
 
 /// Wait-free `ArcSwap<BTreeMap>` registry with serialized Copy-on-Write updates.
 pub(crate) struct CowMap<K, V> {
@@ -29,13 +30,6 @@ impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
     #[inline]
     pub(crate) fn load(&self) -> Guard<Arc<BTreeMap<K, V>>> {
         self.map.load()
-    }
-
-    pub(crate) fn insert(&self, key: K, value: V) {
-        let _guard = self.write_lock.lock();
-        let mut next = (**self.map.load()).clone();
-        next.insert(key, value);
-        self.map.store(Arc::new(next));
     }
 
     pub(crate) fn get_or_insert_with(&self, key: K, create: impl FnOnce() -> V) -> V {
@@ -90,16 +84,9 @@ impl<K: Ord + Clone, V: Clone> CowMap<K, V> {
     }
 
     pub(crate) fn remove(&self, key: &K) -> bool {
-        self.remove_if(key, |_| true)
-    }
-
-    pub(crate) fn remove_if<Q: Ord + ?Sized>(&self, key: &Q, pred: impl FnOnce(&V) -> bool) -> bool
-    where
-        K: Borrow<Q>,
-    {
         let _guard = self.write_lock.lock();
         let current = self.map.load();
-        if !current.get(key).is_some_and(pred) {
+        if !current.contains_key(key) {
             return false;
         }
         let mut next = (**current).clone();
@@ -146,6 +133,7 @@ pub(super) struct VectorIndexRegistry {
     payload_indexes: PayloadIndexCache,
     sparse_indexes: SparseIndexCache,
     multivec_indexes: MultiVectorIndexCache,
+    branch_deltas: Arc<BranchDeltaCache>,
     maint_lock: Arc<Mutex<()>>,
     #[cfg(test)]
     payload_rebuilds: Arc<AtomicUsize>,
@@ -162,6 +150,7 @@ impl VectorIndexRegistry {
             payload_indexes: Arc::new(CowMap::new()),
             sparse_indexes: Arc::new(CowMap::new()),
             multivec_indexes: Arc::new(CowMap::new()),
+            branch_deltas: Arc::new(BranchDeltaCache::new()),
             maint_lock: Arc::new(Mutex::new(())),
             #[cfg(test)]
             payload_rebuilds: Arc::new(AtomicUsize::new(0)),
@@ -211,6 +200,11 @@ impl VectorIndexRegistry {
     #[inline]
     pub(super) fn multivec_indexes(&self) -> &MultiVectorIndexCache {
         &self.multivec_indexes
+    }
+
+    #[inline]
+    pub(super) fn branch_deltas(&self) -> &Arc<BranchDeltaCache> {
+        &self.branch_deltas
     }
 
     pub(super) fn spfresh_gen_state(
@@ -271,6 +265,7 @@ impl VectorIndexRegistry {
         self.payload_indexes.remove(&table_id);
         self.sparse_indexes.retain(|&(tid, _), _| tid != table_id);
         self.multivec_indexes.retain(|&(tid, _), _| tid != table_id);
+        self.branch_deltas.purge_table(table_id);
     }
 
     pub(super) fn accumulate_microbatch_stats(&self, snap: &mut VectorPerfMetricsSnapshot) {

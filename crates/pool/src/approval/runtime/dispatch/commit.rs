@@ -233,14 +233,24 @@ impl Runtime {
                     .append_routed_entries(shard_id, term, &routed_items)?;
             let first_global_order = global_entries.first().map_or(0, |entry| entry.order);
             let last_global_order = global_entries.last().map_or(0, |entry| entry.order);
-            coord.replicate_entries(global_entries)?;
-            let committed = publication.commit_batch(records, project_fn)?;
-            if last_global_order > 0 {
-                coord
-                    .replicated_log()
-                    .mark_routed_projected(last_global_order, first_global_order)?;
-            }
-            return Ok(committed);
+            // Global routed entries already have durable proofs, even if
+            // local publication never reaches its attempted/published masks.
+            let result = (|| {
+                coord.replicate_entries(global_entries)?;
+                let committed = publication.commit_batch(records, project_fn)?;
+                if last_global_order > 0 {
+                    coord
+                        .replicated_log()
+                        .mark_routed_projected(last_global_order, first_global_order)?;
+                }
+                Ok(committed)
+            })();
+            return result.map_err(|error| match error {
+                Error::ResourceExhausted(_) | Error::InvalidArgument(_) => {
+                    Error::outcome_unknown(format!("routed approval failed after append: {error}"))
+                }
+                error => error,
+            });
         }
         let shared = &self.bound.shared;
         let router = self.shard_project_hook();

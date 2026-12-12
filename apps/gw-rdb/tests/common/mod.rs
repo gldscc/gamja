@@ -67,6 +67,15 @@ impl LiveRdbStack {
     }
 
     pub async fn start_with_shards(id_vault_url: Option<String>, shard_count: usize) -> Self {
+        Self::start_with_shards_and_tuning(id_vault_url, shard_count, None, None).await
+    }
+
+    pub async fn start_with_shards_and_tuning(
+        id_vault_url: Option<String>,
+        shard_count: usize,
+        memory_bytes: Option<usize>,
+        gc_interval_secs: Option<u64>,
+    ) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let img = if shard_count == 1 {
             let img = dir.path().join("agent-rdb-e2e.img");
@@ -92,7 +101,10 @@ impl LiveRdbStack {
             "GAMJA_TLS_DIR" => Some(agent_tls_dir.to_str().unwrap().into()),
             "GAMJA_MEDIA_CLASS" if shard_count > 1 => Some("nvme".into()),
             "GAMJA_NVME_SHARDS_PER_DISK" if shard_count > 1 => Some(shard_count.to_string()),
-            "GAMJA_MEMORY_BYTES" if shard_count > 1 => Some((64 * 1024 * 1024).to_string()),
+            "GAMJA_MEMORY_BYTES" => memory_bytes
+                .or((shard_count > 1).then_some(64 * 1024 * 1024))
+                .map(|b| b.to_string()),
+            "GAMJA_GC_INTERVAL_SECS" => gc_interval_secs.map(|s| s.to_string()),
             _ => None,
         })
         .unwrap();
@@ -111,25 +123,35 @@ impl LiveRdbStack {
         let gw_tls_dir = dir.path().join("gw-rdb-pki");
         write_pki_files_atomic(&gw_tls_dir, &ca_pem, &gc, &gk).unwrap();
 
+        let (cc, ck) = sign_leaf(
+            &ca,
+            now,
+            21,
+            PeerRole::Console,
+            "console-rdb-e2e",
+            "127.0.0.1",
+        );
+        write_pki_files_atomic(&dir.path().join("console-pki"), &ca_pem, &cc, &ck).unwrap();
+
         let (edge_cert_pem, edge_key_pem) =
             sign_leaf(&ca, now, 22, PeerRole::Edge, "gamja-edge-e2e", "127.0.0.1");
         let mut gw_cfg = RdbGatewayConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
             data_api_bind: "127.0.0.1:0".parse().unwrap(),
-            metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
             id_vault_url: id_vault_url.clone(),
             pg_tls: PgTlsSettings {
                 mode: PgTlsMode::EdgeMtls,
             },
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(rpc_addr.to_string()),
-                tls_dir: Some(gw_tls_dir.clone()),
-                ..Default::default()
-            }),
             ..Default::default()
         };
+        gw_cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+        gw_cfg.base.metrics_bind = None;
+        gw_cfg.base.bootstrap = Some(BootstrapSettings {
+            agent_addr: Some(rpc_addr.to_string()),
+            tls_dir: Some(gw_tls_dir.clone()),
+            ..Default::default()
+        });
         gw_cfg.auth.allow_insecure_loopback = true;
         let (sc, sk) = sign_leaf(
             &ca,
@@ -202,6 +224,33 @@ impl LiveRdbStack {
     }
 
     /// Connect to `:5432` as `postgres` using a real AWS `rds-db:connect` IAM SigV4 token over TLS.
+    pub async fn start_console(
+        &self,
+        issuer: &str,
+        endpoint: String,
+    ) -> gamja_console::ConsoleUserNode {
+        let mut cfg = gamja_console::ConsoleConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            metrics_bind: None,
+            public_origin: "http://localhost:8080".into(),
+            allow_insecure_loopback: true,
+            rdb_endpoint: Some(endpoint),
+            bootstrap: Some(BootstrapSettings {
+                agent_addr: Some(self.agent.rpc_addr().to_string()),
+                tls_dir: Some(self._dir.path().join("console-pki")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.auth.oidc = Some(
+            serde_json::from_value(serde_json::json!({
+                "issuer":issuer,"client_id":"console","allowed_algorithms":["EdDSA"]
+            }))
+            .unwrap(),
+        );
+        gamja_console::ConsoleUserNode::start(cfg).await.unwrap()
+    }
+
     pub async fn connect_postgres_iam(
         &self,
         database: &str,
@@ -234,22 +283,22 @@ impl LiveRdbStack {
     /// Start a second independent stateless `gamja-gw-rdb` replica sharing the same backend.
     pub async fn start_replica_gw(&self) -> RdbGatewayNode {
         let mut gw_cfg = RdbGatewayConfig {
-            bind: "127.0.0.1:0".parse().unwrap(),
             data_api_bind: "127.0.0.1:0".parse().unwrap(),
-            metrics_bind: None,
             region: "us-east-1".into(),
             cluster: "default".into(),
             id_vault_url: self.id_vault_url.clone(),
             pg_tls: PgTlsSettings {
                 mode: PgTlsMode::EdgeMtls,
             },
-            bootstrap: Some(BootstrapSettings {
-                agent_addr: Some(self.agent.rpc_addr().to_string()),
-                tls_dir: Some(self.gw_tls_dir.clone()),
-                ..Default::default()
-            }),
             ..Default::default()
         };
+        gw_cfg.base.bind = "127.0.0.1:0".parse().unwrap();
+        gw_cfg.base.metrics_bind = None;
+        gw_cfg.base.bootstrap = Some(BootstrapSettings {
+            agent_addr: Some(self.agent.rpc_addr().to_string()),
+            tls_dir: Some(self.gw_tls_dir.clone()),
+            ..Default::default()
+        });
         gw_cfg.auth.allow_insecure_loopback = true;
         RdbGatewayNode::start(gw_cfg).await.unwrap()
     }

@@ -4,8 +4,8 @@ use super::schema_ext::{decode_multi_vector_index, decode_payload_index, decode_
 use crate::table::{
     AttributeType, DistanceMetric, GlobalSecondaryIndex, KeyAttribute, KeySchema,
     LocalSecondaryIndex, PayloadFieldType, Projection, ProvisionedThroughput, QuantizationKind,
-    SparseMetric, SparseTokenizerMode, TableName, TableOwnership, TableSpec, TtlSpec,
-    VectorIndexSpec,
+    SparseMetric, SparseTokenizerMode, StreamSpecification, StreamViewType, TableName,
+    TableOwnership, TableSpec, TtlSpec, VectorIndexSpec,
 };
 use model::{Error, Result};
 use serde_json::{Map, Value};
@@ -80,6 +80,39 @@ pub fn parse_multi_vector_metric(raw: &str) -> Result<DistanceMetric> {
 ///
 /// The table catalog assigns the [`TableId`](crate::table::TableId); a caller-supplied `TableId`
 /// is rejected (#889).
+/// Decode the closed AWS StreamSpecification shape.
+pub fn decode_stream_specification(value: &Value, now_ms: u64) -> Result<StreamSpecification> {
+    let object = value
+        .as_object()
+        .ok_or_else(|| Error::InvalidArgument("StreamSpecification must be an object".into()))?;
+    if object
+        .keys()
+        .any(|key| !matches!(key.as_str(), "StreamEnabled" | "StreamViewType"))
+    {
+        return Err(Error::InvalidArgument(
+            "unsupported StreamSpecification field".into(),
+        ));
+    }
+    let enabled = object
+        .get("StreamEnabled")
+        .and_then(Value::as_bool)
+        .ok_or_else(|| Error::InvalidArgument("StreamEnabled must be a boolean".into()))?;
+    let view_type: Option<StreamViewType> = object
+        .get("StreamViewType")
+        .map(|view| {
+            serde_json::from_value(view.clone())
+                .map_err(|_| Error::InvalidArgument("invalid StreamViewType".into()))
+        })
+        .transpose()?;
+    let stream = StreamSpecification {
+        enabled,
+        view_type,
+        label_ms: if enabled { now_ms.max(1) } else { 0 },
+    };
+    stream.validate()?;
+    Ok(stream)
+}
+
 pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize)> {
     let obj = val.as_object().ok_or_else(|| {
         Error::InvalidArgument("CreateTable request must be a JSON object".into())
@@ -145,6 +178,10 @@ pub fn decode_create_table(val: &Value, now_ms: u64) -> Result<(TableSpec, usize
         throughput,
         created_at_ms: now_ms,
         incarnation: super::super::allocate_table_incarnation(),
+        stream_specification: obj
+            .get("StreamSpecification")
+            .map(|v| decode_stream_specification(v, now_ms))
+            .transpose()?,
     };
     spec.validate()?;
     Ok((spec, initial_partitions))

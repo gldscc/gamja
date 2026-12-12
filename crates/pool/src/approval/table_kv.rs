@@ -1,5 +1,6 @@
 //! Tier 1 Approval Journal projection, validation, and checkpointing for `b"TKV1"` table KV batches.
 
+use super::TableKvProjectObserver;
 use bytes::Bytes;
 use contracts::{
     storage::{Tkv1Decoder, is_authoritative_kv_key},
@@ -9,21 +10,60 @@ use model::{Error, Result};
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
 use volume::{
-    KvGuard, KvOp, Store, Transaction,
-    budget::MemoryLease,
+    AppendedPageBudgetExceeded, KvGuard, KvOp, PAGE_BYTES, Store, Transaction,
+    budget::{MAX_WRITE_BYTES, MemoryLease},
     journal::{
         Record,
         approval::{Decision, Payload},
     },
-    tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES},
+    tree::{MAX_KEY_BYTES, MAX_VALUE_BYTES, max_appended_pages},
 };
 
+pub(super) type ProjectObserverSlot = parking_lot::RwLock<Option<TableKvProjectObserver>>;
+
 pub(crate) const TABLE_KV_MUTATION_BYTES: usize = 4 + 8 + 4 + 4;
+const REPLICATED_PAGE_LIMIT: usize = MAX_WRITE_BYTES / PAGE_BYTES;
+static PROJECTION_PAGE_BUDGET_TRIPS: AtomicU64 = AtomicU64::new(0);
+
+impl super::Runtime {
+    /// OpenMetrics sample for appended-page budget violations in approved TKV1 projection.
+    pub fn table_kv_projection_openmetrics() -> String {
+        const METRIC: &str = "gamja_table_kv_projection_page_budget_trips_total";
+        let trips = PROJECTION_PAGE_BUDGET_TRIPS.load(Ordering::Relaxed);
+        format!(
+            "# HELP {METRIC} Total appended-page budget violations during approved table KV projection.\n\
+             # TYPE {METRIC} counter\n\
+             {METRIC} {trips}\n"
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ApplyMode {
+    Local,
+    Approved,
+}
+
+fn approved_projection_error(error: Error) -> Error {
+    if let Some(budget) = AppendedPageBudgetExceeded::from_error(&error) {
+        PROJECTION_PAGE_BUDGET_TRIPS.fetch_add(1, Ordering::Relaxed);
+        return Error::outcome_unknown(format!(
+            "approved TKV1 projection exceeded page budget: {budget}"
+        ));
+    }
+    match error {
+        Error::ResourceExhausted(_) | Error::InvalidArgument(_) => {
+            Error::outcome_unknown(format!("approved TKV1 projection failed: {error}"))
+        }
+        error => error,
+    }
+}
+
 const GLOBAL_SCHEMA_TABLES_PREFIX: &[u8] = b"\x82tbl/\x00\x00\x00\x00\x00\x00\x00\x00/meta/tables/";
 const LOCAL_SCHEMA_KEY_LEN: usize = TABLE_KEY_PREFIX.len() + 8 + b"/meta/schema".len();
 
@@ -41,6 +81,7 @@ pub(crate) fn is_allowed_tkv1_kv_key(key: &[u8]) -> bool {
 fn is_cow_gen_key(key: &[u8]) -> bool {
     is_ddl_schema_key(key)
         || key.starts_with(branch::keys::HIST)
+        || key.starts_with(branch::keys::HIST_GEN)
         || key.starts_with(branch::keys::PIN)
         || key == branch::keys::MAIN_LAST_GEN
 }
@@ -64,14 +105,27 @@ pub(super) fn tkv1_limits_for_store(store: &Store) -> Tkv1Limits {
 pub(crate) struct ValidatedTableKvBatch {
     payload: Bytes,
     op_count: usize,
+    max_pages: usize,
 }
 
 impl ValidatedTableKvBatch {
     pub(crate) fn new(store: &Store, payload: Bytes) -> Result<Self> {
         let decoder = tkv1_decoder(store, &payload)?;
         let op_count = decoder.operation_count();
-        decoder.visit(is_allowed_tkv1_kv_key, |_| {})?;
-        Ok(Self { payload, op_count })
+        let mut max_pages = 0usize;
+        decoder.visit(is_allowed_tkv1_kv_key, |op| {
+            let edit = match op {
+                TableKvOp::Put(key, value) => Some((key.len(), Some(value.len()))),
+                TableKvOp::Delete(key) => Some((key.len(), None)),
+                TableKvOp::AssertAbsent(_) | TableKvOp::AssertEq(..) => None,
+            };
+            max_pages = max_pages.saturating_add(max_appended_pages(edit));
+        })?;
+        Ok(Self {
+            payload,
+            op_count,
+            max_pages,
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -94,7 +148,7 @@ pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<bool> {
         return Ok(true);
     }
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    apply_ops_to_store(store, decoder, &reservation)
+    apply_ops_to_store(store, decoder, &reservation, None, ApplyMode::Local)
 }
 
 fn project_tkv1_decoder<'a>(
@@ -115,6 +169,7 @@ fn apply_cow_kv_ops_to_store(
     store: &Store,
     guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
+    mode: ApplyMode,
 ) -> Result<bool> {
     let puts_pin = ops
         .iter()
@@ -125,7 +180,7 @@ fn apply_cow_kv_ops_to_store(
     if puts_pin {
         crate::branch::pin_cache_for_store(store.id()).note_pin_created();
     }
-    let res = store.transaction_wait(Duration::from_secs(10), |tx| {
+    let operation = |tx: &mut Transaction<'_>| {
         for &guard in guards {
             let ok = match guard {
                 KvGuard::Absent(key) => tx.get(key)?.is_none(),
@@ -142,7 +197,12 @@ fn apply_cow_kv_ops_to_store(
             }
         }
         Ok(true)
-    });
+    };
+    let timeout = Duration::from_secs(10);
+    let res = match mode {
+        ApplyMode::Local => store.transaction_wait(timeout, operation),
+        ApplyMode::Approved => store.approved_cow_transaction_wait(timeout, operation),
+    };
     if ((res.is_err() || matches!(res, Ok(false))) && puts_pin)
         || (matches!(res, Ok(true)) && deletes_pin)
     {
@@ -172,6 +232,8 @@ fn apply_ops_to_store(
     store: &Store,
     decoder: Tkv1Decoder<'_>,
     reservation: &ApplyReservation,
+    observer: Option<&TableKvProjectObserver>,
+    mode: ApplyMode,
 ) -> Result<bool> {
     let count = decoder.operation_count();
     if count != reservation.count {
@@ -197,14 +259,31 @@ fn apply_ops_to_store(
     if count == 0 {
         return Ok(true);
     }
-    if !needs_cow {
-        if guards.is_empty() {
-            store.commit_kv_ops(&kv_ops, Duration::from_secs(10))?;
-            return Ok(true);
-        }
-        return store.commit_kv_ops_checked(&guards, &kv_ops, Duration::from_secs(10));
+    #[cfg(test)]
+    if matches!(mode, ApplyMode::Approved)
+        && page_budget_tests::FORCE_PROJECTION_BUDGET_TRIP.replace(false)
+    {
+        return Err(Error::backend(AppendedPageBudgetExceeded {
+            pages_needed: REPLICATED_PAGE_LIMIT + 1,
+            limit: REPLICATED_PAGE_LIMIT,
+        }));
     }
-    apply_cow_kv_ops_to_store(store, &guards, &kv_ops)
+    let timeout = Duration::from_secs(10);
+    let applied = if needs_cow {
+        apply_cow_kv_ops_to_store(store, &guards, &kv_ops, mode)?
+    } else {
+        match mode {
+            ApplyMode::Local if guards.is_empty() => {
+                store.commit_kv_ops(&kv_ops, timeout).map(|()| true)
+            }
+            ApplyMode::Local => store.commit_kv_ops_checked(&guards, &kv_ops, timeout),
+            ApplyMode::Approved => store.commit_approved_kv_ops(&guards, &kv_ops, timeout),
+        }?
+    };
+    if applied && let Some(observer) = observer {
+        observer(&kv_ops);
+    }
+    Ok(applied)
 }
 
 pub(crate) struct TableKvPreparedStage {
@@ -252,8 +331,11 @@ impl TableKvPreparedContext {
                 "TKV1 approval payload length outside bound".into(),
             ));
         }
-        let decoder = project_tkv1_decoder(store, &self.payload, op_count)?;
-        let applied = apply_ops_to_store(store, decoder, &self.reservation)?;
+        let decoder = project_tkv1_decoder(store, &self.payload, op_count)
+            .map_err(approved_projection_error)?;
+        let applied =
+            apply_ops_to_store(store, decoder, &self.reservation, None, ApplyMode::Approved)
+                .map_err(approved_projection_error)?;
         self.applied.store(applied, Ordering::Release);
         Ok(())
     }
@@ -268,7 +350,15 @@ pub(crate) fn prepare_batch(
     let ValidatedTableKvBatch {
         payload: encoded_ops,
         op_count,
+        max_pages,
     } = batch;
+    // Preparation runs before assigning a journal position to this survivor.
+    if max_pages > REPLICATED_PAGE_LIMIT {
+        return Err(Error::backend(AppendedPageBudgetExceeded {
+            pages_needed: max_pages,
+            limit: REPLICATED_PAGE_LIMIT,
+        }));
+    }
     let reservation = ApplyReservation::new(store, op_count)?;
     let op_count = u32::try_from(op_count)
         .map_err(|_| Error::InvalidArgument("TKV1 operation count exceeds u32".into()))?;
@@ -315,6 +405,7 @@ pub(crate) fn project(
     payload: Payload<'_>,
     record: &Record,
     decision: Decision<'_>,
+    observer: Option<&ProjectObserverSlot>,
 ) -> Result<()> {
     if !payload.belongs_to(store) {
         return Err(Error::Corruption(
@@ -330,12 +421,24 @@ pub(crate) fn project(
             "TKV1 approval payload length outside bound".into(),
         ));
     }
-    let _memory = store.reserve_memory(payload_len + 256)?;
+    let _memory = store
+        .reserve_memory(payload_len + 256)
+        .map_err(approved_projection_error)?;
     let mut raw = vec![0u8; payload_len];
     payload.read(&mut raw)?;
-    let decoder = project_tkv1_decoder(store, &raw, op_count)?;
-    let reservation = ApplyReservation::new(store, decoder.operation_count())?;
-    apply_ops_to_store(store, decoder, &reservation).map(drop)
+    let decoder = project_tkv1_decoder(store, &raw, op_count).map_err(approved_projection_error)?;
+    let reservation = ApplyReservation::new(store, decoder.operation_count())
+        .map_err(approved_projection_error)?;
+    let observer = observer.map(ProjectObserverSlot::read);
+    apply_ops_to_store(
+        store,
+        decoder,
+        &reservation,
+        observer.as_deref().and_then(Option::as_ref),
+        ApplyMode::Approved,
+    )
+    .map_err(approved_projection_error)
+    .map(drop)
 }
 
 pub(crate) fn checkpoint<'store>(
@@ -359,6 +462,9 @@ pub(crate) fn checkpoint<'store>(
     // TKV1 batches were atomically projected onto `store` in `project` / `recover`.
     Ok((tx, true))
 }
+
+#[cfg(test)]
+mod page_budget_tests;
 
 #[cfg(test)]
 mod tests {
@@ -583,7 +689,7 @@ mod tests {
                         Shard::open_embedded(container, Arc::clone(&store), 0, true)?,
                         Shard::open_embedded(container, Arc::clone(&store), 1, true)?,
                     ],
-                    |payload, record, decision| project(&store, payload, record, decision),
+                    |payload, record, decision| project(&store, payload, record, decision, None),
                 )
                 .map(drop),
             );

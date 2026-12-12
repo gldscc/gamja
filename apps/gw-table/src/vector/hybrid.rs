@@ -480,6 +480,8 @@ mod tests {
                 },
                 created_at_ms: 0,
                 incarnation: 0,
+                stream_specification: None,
+                schema_version: 0,
             }),
             dir: Arc::new(PartitionDirectorySnapshot {
                 table_id: tid,

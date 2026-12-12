@@ -6,7 +6,10 @@ use crate::{
         cdc_gate::CdcEmission,
         codec::{ROW_TAG_SLAB, ROW_TAG_SLAB_MULTI, SplitFenceState, decode_slab_row_ptrs},
         projection::{ItemTransition, apply_item_transition, load_split_state_tx},
-        split_codec::{row_pk_bounds, split_purge_ranges},
+        split_codec::{
+            DecodedSplitSnapshot, SplitSnapshotRow, row_pk_bounds, split_purge_ranges,
+            validate_split_range,
+        },
         store_io::{SnapshotRangeScan, scan_snapshot_range, scan_snapshot_range_limited},
     },
     keys,
@@ -15,7 +18,7 @@ use contracts::{
     slab::{ExtentPtr, ScopedSlabWrite, SlabPort},
     table::{SplitPurgeReq, SplitSealReq, TableId, TableKey, split_fence_token_mismatch_error},
 };
-use model::Result;
+use model::{Error, Result};
 
 /// Binds a target partition's `SplitFenceState` to `op_id` before importing snapshot pages,
 /// rejecting retired or superseded operations and retiring any older unsealed import owner.
@@ -87,25 +90,36 @@ pub(super) fn check_split_import_fence(fence: &SplitFenceState, op_id: u64) -> R
     Ok(())
 }
 
-/// Verifies that a purge request for `req.op_id` is authorized against `fence`.
-/// Returns `Ok(true)` to execute the purge, `Ok(false)` when this exact op already retired the
-/// source fence to `[keep_start_pk, keep_end_pk)`, or `Err` if stale/superseded.
-pub(super) fn check_split_purge_fence(
-    fence: &SplitFenceState,
-    req: &SplitPurgeReq,
-) -> Result<bool> {
+pub(super) struct SplitKeepRange<'a> {
+    pub start: &'a [u8],
+    pub end: Option<&'a [u8]>,
+}
+
+/// Authorize both the snapshot scan and the transaction against the same request.
+/// Only an exact retry of a retired operation may skip the purge.
+pub(super) fn check_split_purge_fence<'a>(
+    fence: &'a SplitFenceState,
+    req: &'a SplitPurgeReq,
+) -> Result<Option<SplitKeepRange<'a>>> {
+    validate_split_range(&req.keep_start_pk, req.keep_end_pk.as_deref())?;
     if req.op_id == 0 {
-        return Ok(true);
+        return Ok(Some(SplitKeepRange {
+            start: &req.keep_start_pk,
+            end: req.keep_end_pk.as_deref(),
+        }));
     }
-    if fence.owner_token == req.op_id && req.op_id > fence.retired_op_watermark {
-        return Ok(true);
-    }
-    if fence.owner_token == 0
-        && fence.retired_op_watermark == req.op_id
-        && fence.start_pk == req.keep_start_pk
-        && fence.end_pk == req.keep_end_pk
-    {
-        return Ok(false);
+    let active = fence.owner_token == req.op_id && req.op_id > fence.retired_op_watermark;
+    let retired = fence.owner_token == 0 && fence.retired_op_watermark == req.op_id;
+    if active || retired {
+        if fence.start_pk != req.keep_start_pk || fence.end_pk != req.keep_end_pk {
+            return Err(Error::Conflict(
+                "split purge keep range differs from fence".into(),
+            ));
+        }
+        return Ok(active.then_some(SplitKeepRange {
+            start: &fence.start_pk,
+            end: fence.end_pk.as_deref(),
+        }));
     }
     let actual = if fence.owner_token != 0 {
         fence.owner_token
@@ -203,17 +217,145 @@ pub(super) fn apply_split_seal_transition(
     Ok(true)
 }
 
+/// Only a fully checked page can supply the sorted keys and bounds for reconciliation.
 pub(super) struct SplitReconcileWindow<'a> {
-    pub(super) table_id: TableId,
-    pub(super) op_id: u64,
-    pub(super) start_pk: &'a [u8],
-    pub(super) end_pk: Option<&'a [u8]>,
-    pub(super) after_row_key: Option<&'a [u8]>,
-    pub(super) page_end_inclusive: Option<&'a [u8]>,
-    pub(super) live_row_keys: &'a [Vec<u8>],
+    table_id: TableId,
+    op_id: u64,
+    range_start: Vec<u8>,
+    range_end: Option<Vec<u8>>,
+    after_row_key: Option<&'a [u8]>,
+    is_final_page: bool,
+    live_row_keys: Vec<Vec<u8>>,
+}
+
+impl<'a> SplitReconcileWindow<'a> {
+    pub(super) fn validate(page: &'a DecodedSplitSnapshot, op_id: u64) -> Result<Self> {
+        let table_id = page.schema.id;
+        let schema = &page.schema.key_schema;
+        validate_split_range(&page.start_pk, page.end_pk.as_deref())
+            .map_err(|_| Error::corruption("invalid split snapshot range"))?;
+        if !page.is_final_page && page.rows.is_empty() {
+            return Err(Error::corruption(
+                "non-final split snapshot page must contain at least one row",
+            ));
+        }
+        let (range_start, range_end) =
+            row_pk_bounds(table_id, &page.start_pk, page.end_pk.as_deref())?;
+        let in_range = |raw: &[u8]| {
+            raw >= range_start.as_slice() && range_end.as_deref().is_none_or(|end| raw < end)
+        };
+        let after_row_key = page.after_row_key.as_deref();
+        if let Some(cursor) = after_row_key {
+            let key = keys::decode_row_key(table_id, cursor)?;
+            super::projection::validate_key_against_schema(&key, schema)?;
+            if !in_range(cursor) || keys::row_key(table_id, &key)? != cursor {
+                return Err(Error::corruption("invalid split snapshot cursor"));
+            }
+        }
+        let mut live_row_keys: Vec<Vec<u8>> = Vec::with_capacity(page.rows.len());
+        for row in &page.rows {
+            let key = match row {
+                SplitSnapshotRow::InlineItem { key, .. }
+                | SplitSnapshotRow::PinnedSlabRaw { key, .. } => key,
+            };
+            super::projection::validate_key_against_schema(key, schema)?;
+            let raw_key = keys::row_key(table_id, key)?;
+            let previous = live_row_keys.last().map(Vec::as_slice).or(after_row_key);
+            if !in_range(&raw_key) || previous.is_some_and(|prev| raw_key.as_slice() <= prev) {
+                return Err(Error::corruption(
+                    "split snapshot row outside range or out of order",
+                ));
+            }
+            if let SplitSnapshotRow::PinnedSlabRaw { raw, .. } = row
+                && decode_slab_row_ptrs(raw)?.is_empty()
+            {
+                return Err(Error::corruption("missing pinned split row extents"));
+            }
+            live_row_keys.push(raw_key);
+        }
+        Ok(Self {
+            table_id,
+            op_id,
+            range_start,
+            range_end,
+            after_row_key,
+            is_final_page: page.is_final_page,
+            live_row_keys,
+        })
+    }
+}
+
+#[cfg(test)]
+mod delete_tests;
+
+pub(super) struct SplitWriteBudget {
+    pub(super) max_rows: usize,
+    max_ops: usize,
+    max_bytes: usize,
+}
+
+impl SplitWriteBudget {
+    pub(super) fn reached(&self, tx: &crate::engine::write_tx::TableWriteTx) -> bool {
+        tx.staged_len() >= self.max_ops || tx.estimated_tkv1_bytes() >= self.max_bytes
+    }
+
+    pub(super) fn new(limits: &volume::Limits) -> Self {
+        let ops = limits.write_limit().operations;
+        Self {
+            max_rows: (ops / 12).clamp(1, 64),
+            max_ops: (ops / 2).max(16),
+            max_bytes: (limits.max_transfer_bytes / 2).max(64 * 1024),
+        }
+    }
 }
 
 impl TableEngine {
+    /// Called after the caller validates its purge or import fence in this transaction.
+    pub(super) fn delete_split_rows_tx(
+        &self,
+        tx: &mut crate::engine::write_tx::TableWriteTx,
+        table_id: TableId,
+        batch: &SplitDeleteBatch,
+        budget: &SplitWriteBudget,
+        now_ms: u64,
+    ) -> Result<(u64, usize)> {
+        let schema = self.get_table_schema_for_write(tx, table_id)?;
+        let mut deleted = 0u64;
+        let mut processed = 0usize;
+        for (_, key) in &batch.keys {
+            // A vanished preimage still advances the scan, but changes no counters.
+            processed += 1;
+            let Some((old_item, old_bytes)) = crate::engine::projection::load_row_tx_with_limit(
+                tx,
+                table_id,
+                key,
+                schema.max_item_bytes(),
+            )?
+            else {
+                continue;
+            };
+            apply_item_transition(
+                tx,
+                ItemTransition {
+                    schema: &schema,
+                    partition_id: self.default_partition_id,
+                    key,
+                    old_item: Some(&old_item),
+                    old_logical_bytes: old_bytes,
+                    new_item: None,
+                    preencoded_raw: None,
+                    timestamp_ms: now_ms,
+                    cdc: CdcEmission::Suppress,
+                },
+            )?;
+            deleted += 1;
+            if budget.reached(tx) {
+                break;
+            }
+        }
+        Ok((deleted, processed))
+    }
+
     /// Deletes any target rows inside the authoritative snapshot page window that are absent from
     /// `window.live_row_keys`, guaranteeing rows deleted on the source between warm copy and final
     /// cutover cannot resurrect. Runs in bounded scan/write batches with exact cursor resumption.
@@ -223,38 +365,42 @@ impl TableEngine {
         window: &SplitReconcileWindow<'_>,
     ) -> Result<()> {
         let table_id = window.table_id;
-        let (range_start, range_end) = row_pk_bounds(table_id, window.start_pk, window.end_pk)?;
-        let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
-        let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
-        let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
+        let page_end_inclusive = if window.is_final_page {
+            None
+        } else {
+            window.live_row_keys.last().map(Vec::as_slice)
+        };
+        let budget = SplitWriteBudget::new(self.store.limits());
         let mut cursor: Option<Vec<u8>> = window.after_row_key.map(<[u8]>::to_vec);
 
         loop {
             let snap = self.store.snapshot()?;
-            let mut stale_keys: Vec<(Vec<u8>, TableKey)> = Vec::with_capacity(max_batch_rows);
-            let mut last_scanned: Option<Vec<u8>> = None;
-            let mut hit_batch_cap = false;
+            let mut batch = SplitDeleteBatch {
+                keys: Vec::with_capacity(budget.max_rows),
+                ..Default::default()
+            };
             scan_snapshot_range(
                 &snap,
-                &range_start,
-                range_end.as_deref(),
+                &window.range_start,
+                window.range_end.as_deref(),
                 cursor.as_deref(),
                 true,
                 |k, _v| {
-                    if let Some(end_inc) = window.page_end_inclusive
+                    if let Some(end_inc) = page_end_inclusive
                         && k > end_inc
                     {
                         return Ok(false);
                     }
-                    last_scanned = Some(k.to_vec());
                     if window
                         .live_row_keys
                         .binary_search_by(|rk| rk.as_slice().cmp(k))
                         .is_err()
                     {
-                        stale_keys.push((k.to_vec(), keys::decode_row_key(table_id, k)?));
-                        if stale_keys.len() >= max_batch_rows {
-                            hit_batch_cap = true;
+                        batch
+                            .keys
+                            .push((k.to_vec(), keys::decode_row_key(table_id, k)?));
+                        if batch.keys.len() >= budget.max_rows {
+                            batch.hit_batch_cap = true;
                             return Ok(false);
                         }
                     }
@@ -263,51 +409,19 @@ impl TableEngine {
             )?;
             drop(snap);
 
-            if stale_keys.is_empty() {
+            if batch.keys.is_empty() {
                 break;
             }
             let now_ms = (self.now_ms)();
             let (deleted, processed) = self.execute_write_tx(table_id, ctx, |tx| {
                 check_split_import_fence(&load_split_state_tx(tx, table_id)?, window.op_id)?;
-                let schema = self.get_table_schema_for_write(tx, table_id)?;
-                let mut deleted = 0u64;
-                let mut processed = 0usize;
-                for (_, key) in &stale_keys {
-                    processed += 1;
-                    let Some((old_item, old_bytes)) =
-                        crate::engine::projection::load_row_tx(tx, table_id, key)?
-                    else {
-                        continue;
-                    };
-                    apply_item_transition(
-                        tx,
-                        ItemTransition {
-                            schema: &schema,
-                            partition_id: self.default_partition_id,
-                            key,
-                            old_item: Some(&old_item),
-                            old_logical_bytes: old_bytes,
-                            new_item: None,
-                            preencoded_raw: None,
-                            timestamp_ms: now_ms,
-                            cdc: CdcEmission::Suppress,
-                        },
-                    )?;
-                    deleted += 1;
-                    if tx.staged_len() >= max_ops || tx.estimated_tkv1_bytes() >= max_bytes {
-                        break;
-                    }
-                }
-                Ok((deleted, processed))
+                self.delete_split_rows_tx(tx, table_id, &batch, &budget, now_ms)
             })?;
             if deleted > 0 {
                 self.bridge.after_commit(ctx, self.store.generation()?)?;
             }
-            if processed < stale_keys.len() {
-                cursor = Some(stale_keys[processed - 1].0.clone());
-            } else if hit_batch_cap {
-                cursor = last_scanned;
-            } else {
+            cursor = batch.next_cursor(processed);
+            if cursor.is_none() {
                 break;
             }
         }
@@ -355,14 +469,25 @@ pub(super) fn can_forward_slab_row_zero_copy(slab: &dyn SlabPort, raw: &[u8]) ->
         }))
 }
 
-pub(crate) struct SplitPurgeBatch {
+#[derive(Default)]
+pub(crate) struct SplitDeleteBatch {
     pub(crate) keys: Vec<(Vec<u8>, TableKey)>,
-    pub(crate) last_scanned: Option<Vec<u8>>,
     pub(crate) hit_batch_cap: bool,
     #[cfg(test)]
     pub(crate) visited_rows: usize,
     #[cfg(test)]
     pub(crate) fetched_entries: usize,
+}
+
+impl SplitDeleteBatch {
+    pub(super) fn next_cursor(mut self, processed: usize) -> Option<Vec<u8>> {
+        if processed == self.keys.len() && !self.hit_batch_cap {
+            return None;
+        }
+        // Both scans stop at the candidate that fills the batch.
+        self.keys.truncate(processed);
+        self.keys.pop().map(|(raw, _)| raw)
+    }
 }
 
 /// Collects up to `max_batch_rows` out-of-range row keys outside `[keep_start_pk, keep_end_pk)`
@@ -374,10 +499,9 @@ pub(crate) fn collect_split_purge_batch(
     keep_end_pk: Option<&[u8]>,
     after_row_key: Option<&[u8]>,
     max_batch_rows: usize,
-) -> Result<SplitPurgeBatch> {
+) -> Result<SplitDeleteBatch> {
     let row_pfx = keys::row_prefix(table_id)?;
     let mut keys = Vec::with_capacity(max_batch_rows);
-    let mut last_scanned: Option<Vec<u8>> = None;
     let mut hit_batch_cap = false;
     #[cfg(test)]
     let mut visited_rows = 0usize;
@@ -408,7 +532,6 @@ pub(crate) fn collect_split_purge_batch(
                 {
                     visited_rows += 1;
                 }
-                last_scanned = Some(k.to_vec());
                 let pk_ord = crate::engine::codec::parse_pk_ord_from_row_key(table_id, k)?;
                 let in_keep = pk_ord >= keep_start_pk && keep_end_pk.is_none_or(|end| pk_ord < end);
                 if !in_keep {
@@ -429,9 +552,8 @@ pub(crate) fn collect_split_purge_batch(
         let _ = fetched;
     }
 
-    Ok(SplitPurgeBatch {
+    Ok(SplitDeleteBatch {
         keys,
-        last_scanned,
         hit_batch_cap,
         #[cfg(test)]
         visited_rows,
@@ -439,3 +561,6 @@ pub(crate) fn collect_split_purge_batch(
         fetched_entries,
     })
 }
+
+#[cfg(test)]
+mod page_tests;

@@ -11,9 +11,13 @@ mod platform;
 mod split_ops;
 mod workers;
 
+pub(crate) use auto_rag::BranchGeneration;
+use auto_rag::UpsertPrecondition;
 pub use auto_rag::{
-    AgentAutoRagRpc, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagCatalogPort, AutoRagEmbedderFactory,
+    AutoRagListedObject, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
     CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+    DEFAULT_BACKFILL_PAGE_LIMIT,
 };
 pub use bridge::PoolDurabilityBridge;
 pub use embedder::HttpChunkEmbedder;
@@ -30,10 +34,10 @@ use crate::catalog::Catalog;
 use crate::runtime::ActiveMaintenanceTracker;
 use contracts::{
     ObjectService,
-    auto_rag::{AutoRagDlqEntry, AutoRagPolicy, AutoRagStatusReply},
+    auto_rag::{AutoRagDlqPage, AutoRagPolicy, AutoRagStatusReply},
     replication::ReplicaGroupId,
     table::{
-        AbortTransactReq, AckCdcReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
+        AbortTransactReq, ApplyGsiBatchReq, BatchGetReq, BatchGetResp, BatchWriteReq,
         BatchWriteResp, CommitTransactReq, CompactVectorsReq, CompactVectorsResp, DeleteItemReq,
         DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
         MultiVectorQueryReq, MultiVectorQueryResp, PartitionDirectoryPort,
@@ -45,7 +49,7 @@ use contracts::{
     },
 };
 use model::Result;
-use pool::approval::Runtime;
+use pool::approval::{Runtime, TableKvProjectObserver};
 use std::{
     sync::Arc,
     time::{Duration, Instant},
@@ -64,9 +68,13 @@ pub struct TableRuntimeConfig {
     pub vector_compact_interval: Duration,
     pub gsi_apply_interval: Duration,
     pub gsi_batch_limit: usize,
+    pub cdc_retention_ms: u64,
     pub auto_rag_poll_interval: Duration,
     pub auto_rag_queue_capacity: usize,
     pub auto_rag_batch_limit: usize,
+    pub enrolled: bool,
+    pub auto_rag_providers:
+        Arc<std::collections::BTreeMap<String, contracts::auto_rag::EmbedEndpointConfig>>,
 }
 
 impl Default for TableRuntimeConfig {
@@ -79,9 +87,12 @@ impl Default for TableRuntimeConfig {
             vector_compact_interval: Duration::from_secs(10),
             gsi_apply_interval: Duration::from_secs(1),
             gsi_batch_limit: 64,
+            cdc_retention_ms: table::engine::cdc_gate::CDC_STREAM_RETENTION_MS,
             auto_rag_poll_interval: Duration::from_millis(50),
             auto_rag_queue_capacity: DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
             auto_rag_batch_limit: DEFAULT_AUTO_RAG_BATCH_LIMIT,
+            enrolled: false,
+            auto_rag_providers: Arc::default(),
         }
     }
 }
@@ -98,6 +109,7 @@ pub struct TableRuntime {
     pub(crate) maintenance: Option<Arc<ActiveMaintenanceTracker>>,
     pub(crate) auto_rag: Arc<AutoRagRuntime>,
     pub(crate) ensure_lock: parking_lot::Mutex<()>,
+    vector_format_term: parking_lot::Mutex<Option<u64>>,
 }
 
 impl TableRuntime {
@@ -141,7 +153,7 @@ impl TableRuntime {
     {
         let slab_port: Arc<dyn contracts::slab::SlabPort> =
             Arc::clone(runtime.pool().blob().slab());
-        Self::open_inner(
+        Self::open_with_slab_and_maintenance(
             store,
             runtime,
             config,
@@ -162,17 +174,20 @@ impl TableRuntime {
     where
         F: FnOnce(TableEngine) -> Arc<dyn GsiRecordSink>,
     {
-        Self::open_inner(
+        let table_runtime = Self::prepare(
             store,
             runtime,
             config,
             slab_port,
             make_gsi_sink,
             maintenance,
-        )
+        )?;
+        table_runtime.activate_owner_vector_format()?;
+        Ok(table_runtime)
     }
 
-    fn open_inner<F>(
+    /// Compose the runtime for startup checks before activating the owner's vector format.
+    pub(crate) fn prepare<F>(
         store: Arc<Store>,
         runtime: Arc<Runtime>,
         config: TableRuntimeConfig,
@@ -187,38 +202,60 @@ impl TableRuntime {
         config.group_id.validate()?;
         let bridge = Arc::new(PoolDurabilityBridge::new(runtime.clone()));
         let engine = TableEngine::with_bridge(Arc::clone(&store), bridge.clone(), slab_port)
-            .with_partition_id(config.partition_id)?;
+            .with_partition_id(config.partition_id)?
+            .with_cdc_retention_ms(config.cdc_retention_ms);
         let gsi_sink = make_gsi_sink(engine.clone());
-        let metrics = Arc::new(TableRuntimeMetrics::default());
-        metrics.refresh_inventory(&engine);
-        let auto_rag = Arc::new(AutoRagRuntime::new(
-            engine.clone(),
-            config.auto_rag_queue_capacity,
-        ));
-        Ok(Arc::new(Self {
+        let auto_rag = Arc::new(
+            AutoRagRuntime::new(engine.clone(), config.auto_rag_queue_capacity)
+                .with_bucket_providers(Arc::clone(&config.auto_rag_providers))
+                .with_enrollment(config.enrolled),
+        );
+        let view = Arc::new(Self {
             store,
             engine,
             runtime,
             bridge,
-            metrics,
+            metrics: Arc::new(TableRuntimeMetrics::default()),
             config,
             gsi_sink,
             maintenance,
             auto_rag,
             ensure_lock: parking_lot::Mutex::new(()),
-        }))
+            vector_format_term: parking_lot::Mutex::new(None),
+        });
+        let view_ref = Arc::downgrade(&view);
+        let observer: TableKvProjectObserver = Arc::new(move |ops| {
+            if let Some(view) = view_ref.upgrade()
+                && let Err(err) = view.engine.refresh_projected_cold_index_bytes(ops)
+            {
+                model::log::warn(
+                    "table",
+                    "could not refresh replicated cold index accounting",
+                    &[model::log::Field::display("error", &err)],
+                );
+            }
+        });
+        view.runtime
+            .install_table_kv_project_observer(observer, || view.engine.reload_cold_index_bytes());
+        view.metrics.refresh_inventory(&view.engine);
+        Ok(view)
+    }
+
+    pub(crate) fn activate_owner_vector_format(&self) -> Result<()> {
+        if self.runtime.is_follower() {
+            return Ok(());
+        }
+        let term = self.runtime.last_term();
+        let mut activated = self.vector_format_term.lock();
+        if *activated != Some(term) {
+            self.engine.activate_vector_directory_format()?;
+            *activated = Some(term);
+        }
+        Ok(())
     }
 
     pub fn auto_rag(&self) -> &Arc<AutoRagRuntime> {
         &self.auto_rag
-    }
-
-    pub fn set_cdc_stream_enabled(&self, table_id: TableId, enabled: bool) -> Result<()> {
-        self.timed_write(|| self.engine.set_cdc_stream_enabled(table_id, enabled))
-    }
-
-    pub fn is_cdc_stream_enabled(&self, table_id: TableId) -> Result<bool> {
-        self.timed_read(|| self.engine.is_cdc_stream_enabled(table_id))
     }
 
     pub fn attach_auto_rag_objects(&self, catalog: Arc<Catalog>, objects: Arc<dyn ObjectService>) {
@@ -231,7 +268,7 @@ impl TableRuntime {
     }
 
     pub fn upsert_auto_rag_policy(&self, policy: &AutoRagPolicy) -> Result<()> {
-        self.auto_rag.upsert_policy(policy)
+        self.auto_rag.upsert_policy(policy, UpsertPrecondition::Any)
     }
 
     pub fn ensure_auto_rag_table(
@@ -248,8 +285,13 @@ impl TableRuntime {
         self.auto_rag.list_policies_masked()
     }
 
-    pub fn list_auto_rag_dlq(&self, policy_id: Option<&str>) -> Result<Vec<AutoRagDlqEntry>> {
-        self.auto_rag.list_dlq(policy_id)
+    pub fn list_auto_rag_dlq(
+        &self,
+        policy_id: Option<&str>,
+        limit: usize,
+        after: Option<&str>,
+    ) -> Result<AutoRagDlqPage> {
+        self.auto_rag.list_dlq(policy_id, limit, after)
     }
 
     pub fn auto_rag_status(&self, policy_id: &str) -> Result<AutoRagStatusReply> {
@@ -302,6 +344,15 @@ impl TableRuntime {
             self.metrics.refresh_inventory(&self.engine);
         }
         res
+    }
+
+    pub fn update_table_schema(
+        &self,
+        id: TableId,
+        expected: u64,
+        update: &contracts::table::TableSchemaUpdate,
+    ) -> Result<TableSchema> {
+        self.timed_write(|| self.engine.update_table_schema(id, expected, update))
     }
 
     pub fn delete_table(&self, table_id: TableId) -> Result<()> {
@@ -480,10 +531,6 @@ impl VectorSearchPort for TableRuntime {
 impl StreamConsumerPort for TableRuntime {
     fn poll_cdc(&self, req: &PollCdcReq) -> Result<PollCdcResp> {
         self.timed_read(|| self.engine.poll_cdc(req))
-    }
-
-    fn ack_cdc(&self, req: &AckCdcReq) -> Result<()> {
-        self.timed_write(|| self.engine.ack_cdc(req))
     }
 
     fn apply_gsi_batch(&self, req: &ApplyGsiBatchReq) -> Result<()> {

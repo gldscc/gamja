@@ -2,43 +2,51 @@
 //! `SparseBlockMaxWand` / `MultiVectorMaxSim` -> `FusionStrategy` & conditional hydration)
 //! with thread-local scratch buffer reuse.
 
-mod fusion;
-mod legs;
+pub(crate) mod fusion;
+pub(crate) mod legs;
 
 use self::{
     fusion::{
         DenseLegHits, FilterStage, HybridResponseContext, build_hybrid_plan_info,
         materialize_hybrid_response, materialize_multivec_items,
     },
-    legs::{LegOutput, SearchLeg, execute_leg},
+    legs::{
+        DenseLegInput, LegExecCtx, MultivecLegInput, SparseLegInput, plan_payload_filter,
+        run_dense_leg, run_multivec_leg, run_sparse_leg,
+    },
 };
-use crate::engine::TableEngine;
+use crate::{
+    engine::{
+        TableEngine, codec::snapshot_row_is_visible, hybrid::cache::resolve_doc_key_from_snap,
+        vector_search::with_fallible_candidate_filter,
+    },
+    keys,
+};
 use contracts::table::{
     ExecutionPath, HybridQueryReq, HybridQueryResp, MultiVectorQueryReq, MultiVectorQueryResp,
-    QueryPlanInfo, SparseIndexSpec, TableSchema, VectorIndexSpec,
+    QueryPlanInfo, SparseIndexSpec, TableId, TableSchema, VectorIndexSpec,
 };
 use model::{Error, Result};
 use std::{cell::RefCell, sync::Arc};
 use vector::{MultiVectorSearchScratch, WandSearchScratch};
+use volume::Snapshot;
 
 pub(crate) struct HybridSearchScratch {
     pub(crate) wand: WandSearchScratch,
-    pub(crate) multivec: MultiVectorSearchScratch,
+    pub(crate) keyed_wand: WandSearchScratch<Vec<u8>>,
+    pub(crate) multivec: MultiVectorSearchScratch<Vec<u8>>,
     pub(crate) raw_q: Vec<(u32, f32)>,
     pub(crate) vec_buf: Vec<f32>,
 }
 
 impl HybridSearchScratch {
     fn new() -> Self {
-        Self::with_vec_buf(Vec::new())
-    }
-
-    fn with_vec_buf(vec_buf: Vec<f32>) -> Self {
         Self {
             wand: WandSearchScratch::new(),
+            keyed_wand: WandSearchScratch::new(),
             multivec: MultiVectorSearchScratch::new(),
             raw_q: Vec::new(),
-            vec_buf,
+            vec_buf: Vec::new(),
         }
     }
 }
@@ -47,7 +55,9 @@ thread_local! {
     static HYBRID_SCRATCH: RefCell<HybridSearchScratch> = RefCell::new(HybridSearchScratch::new());
 }
 
-fn with_hybrid_scratch<R>(f: impl FnOnce(&mut HybridSearchScratch) -> Result<R>) -> Result<R> {
+pub(crate) fn with_hybrid_scratch<R>(
+    f: impl FnOnce(&mut HybridSearchScratch) -> Result<R>,
+) -> Result<R> {
     HYBRID_SCRATCH.with(|cell| match cell.try_borrow_mut() {
         Ok(mut scratch) => f(&mut scratch),
         Err(_) => {
@@ -64,6 +74,46 @@ pub(crate) fn hybrid_scratch_reserved_bytes() -> (usize, usize) {
             (s.wand.reserved_bytes(), s.multivec.reserved_bytes())
         })
     })
+}
+
+/// Reads the canonical order-encoded TableKey for a snapshot index candidate.
+pub(crate) fn snapshot_rank_key(
+    snap: &Snapshot,
+    table_id: TableId,
+    doc_id: u64,
+) -> Result<Vec<u8>> {
+    let doc_id =
+        u32::try_from(doc_id).map_err(|_| Error::corruption("invalid table document ID"))?;
+    let key = keys::doc_key_by_id(table_id, doc_id)?;
+    snap.get_with(&key, |raw| Ok(raw.to_vec()))?
+        .ok_or_else(|| Error::corruption("table index document is missing its key mapping"))
+}
+
+/// Apply row visibility before document IDs consume the ranking budget.
+pub(crate) fn with_visible_doc_candidates<T>(
+    engine: &TableEngine,
+    snap: &Snapshot,
+    table_id: TableId,
+    search: impl FnOnce(&mut dyn FnMut(u64) -> bool) -> Result<T>,
+) -> Result<T> {
+    if engine
+        .get_table_schema_from_snap(snap, table_id)?
+        .ttl
+        .is_none()
+    {
+        return search(&mut |_| true);
+    }
+    with_fallible_candidate_filter(
+        |doc_id| {
+            let doc_id = u32::try_from(doc_id)
+                .map_err(|_| Error::corruption("invalid table document ID"))?;
+            let Some(key) = resolve_doc_key_from_snap(snap, table_id, doc_id)? else {
+                return Ok(false);
+            };
+            snapshot_row_is_visible(snap, &keys::row_key(table_id, &key)?)
+        },
+        search,
+    )
 }
 
 impl TableEngine {
@@ -119,18 +169,7 @@ impl TableEngine {
 
         with_hybrid_scratch(|scratch| {
             let filter_stage = Arc::new(match &req.payload_filter {
-                Some(predicate) => execute_leg(
-                    self,
-                    &snap,
-                    req.table_id,
-                    SearchLeg::PayloadPreFilter {
-                        predicate,
-                        schema: &schema,
-                    },
-                    &FilterStage::Unfiltered,
-                    scratch,
-                )?
-                .into_prefilter(),
+                Some(predicate) => plan_payload_filter(self, &snap, &schema, predicate)?,
                 None => FilterStage::Unfiltered,
             });
 
@@ -227,18 +266,7 @@ impl TableEngine {
         }
         with_hybrid_scratch(|scratch| {
             let filter_stage = Arc::new(match &req.payload_filter {
-                Some(predicate) => execute_leg(
-                    self,
-                    &snap,
-                    req.table_id,
-                    SearchLeg::PayloadPreFilter {
-                        predicate,
-                        schema: &schema,
-                    },
-                    &FilterStage::Unfiltered,
-                    scratch,
-                )?
-                .into_prefilter(),
+                Some(predicate) => plan_payload_filter(self, &snap, &schema, predicate)?,
                 None => FilterStage::Unfiltered,
             });
 
@@ -255,19 +283,21 @@ impl TableEngine {
                 });
             }
 
-            let (ranked, index_len) = execute_leg(
-                self,
-                &snap,
-                req.table_id,
-                SearchLeg::MultiVectorMaxSim {
+            let (ranked, index_len) = run_multivec_leg(
+                &LegExecCtx {
+                    engine: self,
+                    snap: &snap,
+                    table_id: req.table_id,
+                },
+                MultivecLegInput {
                     spec: mv_spec,
                     query_vectors: &req.query_vectors,
                     top_k: req.top_k,
+                    shadowed: None,
                 },
                 &filter_stage,
                 scratch,
-            )?
-            .into_multivec();
+            )?;
 
             let plan = QueryPlanInfo {
                 execution_path: ExecutionPath::MultiVectorMaxSim,
@@ -276,14 +306,8 @@ impl TableEngine {
                     .unwrap_or(index_len as u64),
                 selectivity_bps: filter_stage.selectivity_bps(),
             };
-            let items = materialize_multivec_items(
-                self,
-                &snap,
-                req.table_id,
-                &ranked,
-                req.include_item,
-                filter_stage.payload_cache(),
-            )?;
+            let items =
+                materialize_multivec_items(self, &snap, req.table_id, ranked, req.include_item)?;
 
             self.record_vector_query(req.table_id);
             Ok(MultiVectorQueryResp {
@@ -351,32 +375,34 @@ fn execute_dense_and_sparse(
         let nprobe = input.nprobe;
         let oversample = input.oversample;
         let needs_doc_ids = input.needs_doc_ids;
-        let mut dense_scratch =
-            HybridSearchScratch::with_vec_buf(std::mem::take(&mut scratch.vec_buf));
+        let mut dense_scratch = std::mem::take(&mut scratch.vec_buf);
 
         let (sparse_res, (dense_res, returned_vec_buf)) = model::exec::global_fanout_pool().join(
             || {
-                execute_leg(
-                    engine,
-                    snap,
-                    table_id,
-                    SearchLeg::SparseBlockMaxWand {
+                run_sparse_leg(
+                    &LegExecCtx {
+                        engine,
+                        snap,
+                        table_id,
+                    },
+                    SparseLegInput {
                         spec: s_spec,
                         text_query: input.text_query,
                         sparse_vector: input.sparse_vector,
-                        leg_k,
+                        top_k: leg_k,
                     },
                     filter_stage,
                     scratch,
                 )
-                .map(LegOutput::into_sparse)
             },
             move || {
-                let res = execute_leg(
-                    &dense_engine,
-                    &dense_snap,
-                    table_id,
-                    SearchLeg::DenseSpfresh {
+                let res = run_dense_leg(
+                    &LegExecCtx {
+                        engine: &dense_engine,
+                        snap: &dense_snap,
+                        table_id,
+                    },
+                    DenseLegInput {
                         spec: &dense_spec,
                         query: &dense_query,
                         leg_k,
@@ -386,9 +412,8 @@ fn execute_dense_and_sparse(
                     },
                     &dense_filter,
                     &mut dense_scratch,
-                )
-                .map(LegOutput::into_dense);
-                (res, dense_scratch.vec_buf)
+                );
+                (res, dense_scratch)
             },
         )?;
         scratch.vec_buf = returned_vec_buf;
@@ -396,11 +421,13 @@ fn execute_dense_and_sparse(
     }
 
     let dense_hits = match (input.dense_spec, input.dense_vec) {
-        (Some(spec), Some(query)) => execute_leg(
-            engine,
-            snap,
-            input.table_id,
-            SearchLeg::DenseSpfresh {
+        (Some(spec), Some(query)) => run_dense_leg(
+            &LegExecCtx {
+                engine,
+                snap,
+                table_id: input.table_id,
+            },
+            DenseLegInput {
                 spec,
                 query,
                 leg_k: input.leg_k,
@@ -409,27 +436,27 @@ fn execute_dense_and_sparse(
                 needs_doc_ids: input.needs_doc_ids,
             },
             filter_stage,
-            scratch,
-        )?
-        .into_dense(),
+            &mut scratch.vec_buf,
+        )?,
         _ => DenseLegHits::Empty,
     };
 
     let sparse_hits = match input.sparse_spec {
-        Some(spec) if sparse_active => execute_leg(
-            engine,
-            snap,
-            input.table_id,
-            SearchLeg::SparseBlockMaxWand {
+        Some(spec) if sparse_active => run_sparse_leg(
+            &LegExecCtx {
+                engine,
+                snap,
+                table_id: input.table_id,
+            },
+            SparseLegInput {
                 spec,
                 text_query: input.text_query,
                 sparse_vector: input.sparse_vector,
-                leg_k: input.leg_k,
+                top_k: input.leg_k,
             },
             filter_stage,
             scratch,
-        )?
-        .into_sparse(),
+        )?,
         _ => Vec::new(),
     };
 
@@ -580,7 +607,44 @@ mod tests {
         for (idx, req) in cases.iter().enumerate() {
             let seq = engine.hybrid_query_with_mode(req, false)?;
             let par = engine.hybrid_query_with_mode(req, true)?;
-            assert!(!seq.items.is_empty() && par == seq, "case {idx}");
+            assert_eq!(par, seq, "case {idx}");
+            assert!(!seq.items.is_empty(), "case {idx}");
+            // Weighted fusion can fill top-k from just one leg.
+            if matches!(req.fusion, FusionStrategy::Rrf { .. }) {
+                assert!(
+                    seq.items.iter().any(|hit| hit.dense_rank.is_some()),
+                    "missing dense hits in case {idx}"
+                );
+                assert!(
+                    seq.items.iter().any(|hit| hit.sparse_rank.is_some()),
+                    "missing sparse hits in case {idx}"
+                );
+            }
+        }
+
+        // A valid empty filter must never become an unfiltered search.
+        let mut filtered = cases[0].clone();
+        filtered.payload_filter = Some(PayloadPredicate::Eq {
+            attribute: "category".into(),
+            value: PayloadValue::Keyword("missing".into()),
+        });
+        for parallel in [false, true] {
+            assert!(
+                engine
+                    .hybrid_query_with_mode(&filtered, parallel)?
+                    .items
+                    .is_empty()
+            );
+        }
+
+        // A wrong index kind must fail even when the other leg has hits.
+        let mut wrong = cases[0].clone();
+        wrong.sparse_index = wrong.dense_index.clone();
+        for parallel in [false, true] {
+            assert!(matches!(
+                engine.hybrid_query_with_mode(&wrong, parallel),
+                Err(Error::InvalidArgument(_))
+            ));
         }
         assert!(hybrid_scratch_reserved_bytes().0 > 0);
         Ok(())

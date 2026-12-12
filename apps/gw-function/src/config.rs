@@ -1,13 +1,13 @@
 //! Function daemon configuration shared by serve and check-config.
 
+use contracts::validation::RejectUnknownFields;
 use function::{
     aws::validation::MAX_ZIP_BYTES,
     ports::RuntimePolicyConfig,
     runtime::{SANDBOX_RSS_OVERHEAD_MIB, parse_internal_endpoint},
 };
 use gateway_kit::{
-    BaseSpec, BaseView, BaseViewMut, EnvReader, default_agent_wait_secs, default_connections,
-    load_env, read_config,
+    BaseConfig, BaseConfigWire, BaseSpec, EnvReader, default_connections, load_env, read_config,
 };
 use model::{Error, Result, env};
 use serde::Deserialize;
@@ -16,13 +16,36 @@ use std::{
     path::{Path, PathBuf},
     time::Duration,
 };
-use transport::{BootstrapConfig, BootstrapSettings, http_client::EgressPolicy};
+use transport::{BootstrapConfig, http_client::EgressPolicy};
+
+const DEFAULT_FUNCTION_DRAIN_SECS: u64 = 70;
+
+const fn default_function_bind() -> SocketAddr {
+    SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED), 8087)
+}
+fn default_region() -> String {
+    "us-east-1".into()
+}
+const fn default_active_requests() -> usize {
+    32
+}
+const fn default_blocking_workers() -> usize {
+    16
+}
+fn default_max_body_bytes() -> usize {
+    RuntimePolicyConfig::default().max_body_bytes
+}
+fn default_max_payload_bytes() -> usize {
+    RuntimePolicyConfig::default().max_payload_bytes
+}
+const fn default_request_timeout_secs() -> u64 {
+    65
+}
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(from = "FunctionGatewayConfigWire")]
 pub struct FunctionGatewayConfig {
-    pub bind: SocketAddr,
-    pub metrics_bind: Option<SocketAddr>,
+    pub base: BaseConfig,
     pub region: String,
     pub max_connections: usize,
     pub max_active_requests: usize,
@@ -30,7 +53,6 @@ pub struct FunctionGatewayConfig {
     pub max_body_bytes: usize,
     pub max_payload_bytes: usize,
     pub request_timeout_seconds: u64,
-    pub drain_timeout_seconds: u64,
     pub runtime: RuntimeSettings,
     pub egress: EgressSettings,
     pub internal_gateways: InternalGateways,
@@ -39,11 +61,65 @@ pub struct FunctionGatewayConfig {
     pub id_vault_url: Option<String>,
     pub auth: auth::OriginAuthFileSettings,
     pub authz: gateway_kit::AuthzSettings,
-    pub bootstrap: Option<BootstrapSettings>,
-    #[serde(skip)]
-    agent_wait_seconds: u64,
-    #[serde(skip)]
     pub(crate) config_dir: Option<PathBuf>,
+}
+
+#[derive(Deserialize)]
+struct FunctionGatewayConfigWire {
+    #[serde(flatten)]
+    base: BaseConfigWire,
+    #[serde(default = "default_region")]
+    region: String,
+    #[serde(default = "default_connections")]
+    max_connections: usize,
+    #[serde(default = "default_active_requests")]
+    max_active_requests: usize,
+    #[serde(default = "default_blocking_workers")]
+    max_blocking_workers: usize,
+    #[serde(default = "default_max_body_bytes")]
+    max_body_bytes: usize,
+    #[serde(default = "default_max_payload_bytes")]
+    max_payload_bytes: usize,
+    #[serde(default = "default_request_timeout_secs")]
+    request_timeout_seconds: u64,
+    #[serde(default)]
+    runtime: RuntimeSettings,
+    #[serde(default)]
+    egress: EgressSettings,
+    #[serde(default)]
+    internal_gateways: InternalGateways,
+    #[serde(default)]
+    id_vault_url: Option<String>,
+    #[serde(default)]
+    auth: auth::OriginAuthFileSettings,
+    #[serde(default)]
+    authz: gateway_kit::AuthzSettings,
+    #[serde(flatten)]
+    _deny_unknown: RejectUnknownFields,
+}
+
+impl From<FunctionGatewayConfigWire> for FunctionGatewayConfig {
+    fn from(w: FunctionGatewayConfigWire) -> Self {
+        Self {
+            base: w
+                .base
+                .into_base_with_drain(default_function_bind(), DEFAULT_FUNCTION_DRAIN_SECS),
+            region: w.region,
+            max_connections: w.max_connections,
+            max_active_requests: w.max_active_requests,
+            max_blocking_workers: w.max_blocking_workers,
+            max_body_bytes: w.max_body_bytes,
+            max_payload_bytes: w.max_payload_bytes,
+            request_timeout_seconds: w.request_timeout_seconds,
+            runtime: w.runtime,
+            egress: w.egress,
+            internal_gateways: w.internal_gateways,
+            id_vault_url: w.id_vault_url,
+            auth: w.auth,
+            authz: w.authz,
+            config_dir: None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -54,6 +130,7 @@ pub struct RuntimeSettings {
     pub max_memory_mb: u32,
     pub max_timeout_seconds: u64,
     pub code_cache_bytes: u64,
+    pub invocation_record_ttl_secs: u64,
 }
 
 impl Default for RuntimeSettings {
@@ -65,6 +142,7 @@ impl Default for RuntimeSettings {
             max_memory_mb: policy.max_memory_mb,
             max_timeout_seconds: policy.max_timeout_seconds,
             code_cache_bytes: policy.code_cache_bytes,
+            invocation_record_ttl_secs: function::invocations::DEFAULT_INVOCATION_RECORD_TTL_SECS,
         }
     }
 }
@@ -111,26 +189,24 @@ pub struct InternalGateways {
 
 impl Default for FunctionGatewayConfig {
     fn default() -> Self {
+        let mut base = BaseConfig::with_bind(default_function_bind());
+        base.drain_timeout_seconds = DEFAULT_FUNCTION_DRAIN_SECS;
         let policy = RuntimePolicyConfig::default();
         Self {
-            bind: SocketAddr::from(([0, 0, 0, 0], 8087)),
-            metrics_bind: Some(SocketAddr::from(([0, 0, 0, 0], 9090))),
-            region: "us-east-1".into(),
+            base,
+            region: default_region(),
             max_connections: default_connections(),
-            max_active_requests: 32,
-            max_blocking_workers: 16,
+            max_active_requests: default_active_requests(),
+            max_blocking_workers: default_blocking_workers(),
             max_body_bytes: policy.max_body_bytes,
             max_payload_bytes: policy.max_payload_bytes,
-            request_timeout_seconds: 65,
-            drain_timeout_seconds: 70,
+            request_timeout_seconds: default_request_timeout_secs(),
             runtime: RuntimeSettings::default(),
             egress: EgressSettings::default(),
             internal_gateways: InternalGateways::default(),
             id_vault_url: None,
             auth: Default::default(),
             authz: Default::default(),
-            bootstrap: None,
-            agent_wait_seconds: default_agent_wait_secs(),
             config_dir: None,
         }
     }
@@ -156,22 +232,8 @@ impl FunctionGatewayConfig {
         }
     }
 
-    fn base(&self) -> BaseView<'_> {
-        BaseView {
-            bind: self.bind,
-            metrics_bind: self.metrics_bind,
-            drain_timeout_seconds: self.drain_timeout_seconds,
-            agent_wait_seconds: self.agent_wait_seconds,
-            bootstrap: self.bootstrap.as_ref(),
-        }
-    }
-
-    pub(crate) const fn agent_wait_seconds(&self) -> u64 {
-        self.agent_wait_seconds
-    }
-
     pub fn build_bootstrap_config(&self) -> Result<BootstrapConfig> {
-        self.base()
+        self.base
             .build_bootstrap_config(BaseSpec::FUNCTION.service_name)
     }
 
@@ -202,14 +264,7 @@ impl FunctionGatewayConfig {
 
     fn apply_env_with(&mut self, get: impl Fn(&str) -> Option<String>) -> Result<()> {
         let env = EnvReader::new(get);
-        BaseViewMut {
-            bind: &mut self.bind,
-            metrics_bind: &mut self.metrics_bind,
-            drain_timeout_seconds: &mut self.drain_timeout_seconds,
-            agent_wait_seconds: &mut self.agent_wait_seconds,
-            bootstrap: &mut self.bootstrap,
-        }
-        .apply_env(&env, &BaseSpec::FUNCTION)?;
+        self.base.apply_env(&env, &BaseSpec::FUNCTION)?;
         env.set_str(env::FUNCTION_REGION, &mut self.region);
         env.set_parsed(
             env::FUNCTION_MAX_CONNECTIONS,
@@ -267,7 +322,8 @@ impl FunctionGatewayConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        self.base().validate(&BaseSpec::FUNCTION)?;
+        self.base
+            .validate_with_max_active(&BaseSpec::FUNCTION, self.max_active_requests)?;
         self.authz.validate()?;
         self.auth.to_auth_config()?;
         self.runtime_policy().validate()?;
@@ -289,7 +345,7 @@ impl FunctionGatewayConfig {
             || !(1..=128).contains(&self.max_blocking_workers)
             || self.max_payload_bytes > self.max_body_bytes
             || !(self.runtime.max_timeout_seconds..=598).contains(&self.request_timeout_seconds)
-            || self.drain_timeout_seconds < self.request_timeout_seconds + 2
+            || self.base.drain_timeout_seconds < self.request_timeout_seconds + 2
             || !(1..=60).contains(&self.egress.connect_timeout_seconds)
             || !(1..=598).contains(&self.egress.request_timeout_seconds)
             || !(1024..=67_108_864).contains(&self.egress.max_response_bytes)
@@ -310,22 +366,10 @@ impl FunctionGatewayConfig {
                 .map_err(|e| Error::InvalidArgument(e.detail().to_owned().into()))?;
         }
         if let Some(url) = &self.id_vault_url {
-            validate_id_vault_url(url)?;
+            gateway_kit::http::IdVaultStsClient::validate_endpoint(url)?;
         }
         Ok(())
     }
-}
-
-/// The id-vault STS peer RPC authorizes callers by their verified cluster-mTLS peer role, so the
-/// endpoint must be a bare `https://` origin.
-fn validate_id_vault_url(url: &str) -> Result<()> {
-    let parsed = transport::http_client::parse_http_url(url)?;
-    if !url.starts_with("https://") || parsed.path_and_query != "/" {
-        return Err(Error::InvalidArgument(
-            "id_vault_url must be an https:// origin".into(),
-        ));
-    }
-    Ok(())
 }
 
 #[cfg(test)]

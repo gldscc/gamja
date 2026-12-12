@@ -218,7 +218,8 @@ impl AdminRouterState {
                     .ascii_serialization(),
             )?
             .verify_origin(req.headers())?;
-            let cookie = request_cookie(&req, "gamja_session").unwrap_or_default();
+            let cookie = request_cookie(&req, contracts::headers::CONSOLE_SESSION_COOKIE)
+                .unwrap_or_default();
             let csrf = front_door::single_header(req.headers(), "x-csrf-token")
                 .unwrap_or("")
                 .to_owned();

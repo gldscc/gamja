@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use std::cmp::Reverse;
+use std::{cmp::Reverse, convert::Infallible};
 
 use super::{
     super::bm25::{BOUND_EPSILON, PostingBlock, PostingList, bm25_idf, bm25_tf},
@@ -267,16 +267,60 @@ pub fn wand_search_lists_with_scratch<F: FnMut(u64) -> bool>(
     scratch.cursors.clear();
     let mut lists = ListRefs::new();
     for &(qw, list) in query_lists {
-        if !qw.is_finite() || qw <= 0.0 || list.blocks.is_empty() {
-            continue;
-        }
-        let scale = match mode {
-            SparseScoreMode::Bm25Table { num_docs, .. } => qw * bm25_idf(list.doc_freq, num_docs),
-            SparseScoreMode::Dot => qw,
-        };
-        push_cursor(&mut lists, &mut scratch.cursors, list, scale, mode);
+        push_weighted_list(
+            &mut lists,
+            &mut scratch.cursors,
+            qw,
+            list.doc_freq,
+            list,
+            mode,
+        );
     }
     run_wand(&lists, mode, top_k, filter, scratch)
+}
+
+/// Executes Block-Max WAND over caller-supplied `(query_weight, effective_df, PostingList)`
+/// tuples using `mode` and reusable `scratch`.
+///
+/// Allows branch-aware queries to score main posting lists under branch-adjusted
+/// `(df, num_docs, avg_dl)` statistics without mutating main's cached index.
+pub fn wand_search_lists_with_df_and_scratch<K: Ord>(
+    query_lists: &[(f32, u64, &PostingList)],
+    mode: SparseScoreMode<'_>,
+    top_k: usize,
+    filter: impl FnMut(u64) -> bool,
+    rank_key: impl FnMut(u64) -> Result<K>,
+    scratch: &mut WandSearchScratch<K>,
+) -> Result<Vec<(K, f32)>> {
+    scratch.last_stats = SearchStats::default();
+    if top_k == 0 || query_lists.is_empty() {
+        return Ok(Vec::new());
+    }
+    scratch.cursors.clear();
+    let mut lists = ListRefs::new();
+    for &(qw, df, list) in query_lists {
+        push_weighted_list(&mut lists, &mut scratch.cursors, qw, df, list, mode);
+    }
+    run_wand_ranked(&lists, mode, top_k, filter, rank_key, scratch)
+}
+
+#[inline]
+fn push_weighted_list<'a>(
+    lists: &mut ListRefs<'a>,
+    cursors: &mut Vec<CursorState>,
+    qw: f32,
+    doc_freq: u64,
+    list: &'a PostingList,
+    mode: SparseScoreMode<'_>,
+) {
+    if !qw.is_finite() || qw <= 0.0 || list.blocks.is_empty() {
+        return;
+    }
+    let scale = match mode {
+        SparseScoreMode::Bm25Table { num_docs, .. } => qw * bm25_idf(doc_freq, num_docs),
+        SparseScoreMode::Dot => qw,
+    };
+    push_cursor(lists, cursors, list, scale, mode);
 }
 
 #[inline]
@@ -299,9 +343,23 @@ fn run_wand<F: FnMut(u64) -> bool>(
     lists: &ListRefs<'_>,
     mode: SparseScoreMode<'_>,
     top_k: usize,
-    mut filter: F,
+    filter: F,
     scratch: &mut WandSearchScratch,
 ) -> Vec<(u64, f32)> {
+    match run_wand_ranked(lists, mode, top_k, filter, Ok::<_, Infallible>, scratch) {
+        Ok(hits) => hits,
+        Err(impossible) => match impossible {},
+    }
+}
+
+fn run_wand_ranked<K: Ord, E>(
+    lists: &ListRefs<'_>,
+    mode: SparseScoreMode<'_>,
+    top_k: usize,
+    mut filter: impl FnMut(u64) -> bool,
+    mut rank_key: impl FnMut(u64) -> std::result::Result<K, E>,
+    scratch: &mut WandSearchScratch<K>,
+) -> std::result::Result<Vec<(K, f32)>, E> {
     scratch.heap.clear();
     if scratch.heap.capacity() < top_k {
         scratch.heap.reserve(top_k);
@@ -314,7 +372,7 @@ fn run_wand<F: FnMut(u64) -> bool>(
         if cursors.is_empty() {
             break;
         }
-        cursors.sort_unstable_by_key(|c| c.doc_id);
+        cursors.sort_unstable_by_key(|c| (c.doc_id, c.list_idx));
 
         let heap_full = scratch.heap.len() >= top_k;
         let threshold = if heap_full {
@@ -375,17 +433,18 @@ fn run_wand<F: FnMut(u64) -> bool>(
                 doc_score += cur.current_score(lists, mode);
             }
             stats.docs_scored += 1;
-            let cand = ScoredDoc {
-                score: doc_score,
-                doc_id: pivot_doc,
-            };
-            if scratch.heap.len() < top_k {
-                scratch.heap.push(Reverse(cand));
-            } else if let Some(Reverse(worst)) = scratch.heap.peek()
-                && cand > *worst
-            {
-                scratch.heap.pop();
-                scratch.heap.push(Reverse(cand));
+            if !heap_full || !doc_score.total_cmp(&threshold).is_lt() {
+                let cand = ScoredDoc {
+                    score: doc_score,
+                    key: rank_key(pivot_doc)?,
+                };
+                if !heap_full {
+                    scratch.heap.push(Reverse(cand));
+                } else if let Some(mut worst) = scratch.heap.peek_mut()
+                    && cand > worst.0
+                {
+                    *worst = Reverse(cand);
+                }
             }
         }
         for cur in &mut cursors[..=p] {
@@ -397,9 +456,9 @@ fn run_wand<F: FnMut(u64) -> bool>(
     scratch.scored_buf.clear();
     scratch.scored_buf.extend(scratch.heap.drain().map(|r| r.0));
     scratch.scored_buf.sort_by(|a, b| b.cmp(a));
-    scratch
+    Ok(scratch
         .scored_buf
-        .iter()
-        .map(|s| (s.doc_id, s.score))
-        .collect()
+        .drain(..)
+        .map(|s| (s.key, s.score))
+        .collect())
 }

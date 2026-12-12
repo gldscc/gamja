@@ -80,6 +80,8 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(s3::DELETE_BUCKET_POLICY, "bucket", false, &[]),
     spec(s3::GET_BUCKET_NOTIFICATION, "bucket", true, &[]),
     spec(s3::PUT_BUCKET_NOTIFICATION, "bucket", false, &[]),
+    spec(s3::GET_BUCKET_AUTO_INDEX, "bucket", true, &[]),
+    spec(s3::PUT_BUCKET_AUTO_INDEX, "bucket", false, &[]),
     // sqs
     spec(sqs::CREATE_QUEUE, "queue", false, TAG_REQ_KEYS),
     spec(sqs::DELETE_QUEUE, "queue", false, &[]),
@@ -166,6 +168,8 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(lambda::ADD_PERMISSION, "function", false, &[]),
     spec(lambda::REMOVE_PERMISSION, "function", false, &[]),
     spec(lambda::GET_POLICY, "function", true, &[]),
+    spec(lambda::LIST_DEAD_LETTERS, "function", true, &[]),
+    spec(lambda::REDRIVE_DEAD_LETTERS, "function", false, &[]),
     // dynamodb
     spec(dynamodb::CREATE_TABLE, "table", false, TAG_REQ_KEYS),
     spec(dynamodb::DESCRIBE_TABLE, "table", true, &[]),
@@ -187,6 +191,10 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
         false,
         DDB_ITEM_KEYS,
     ),
+    spec(dynamodb::LIST_STREAMS, "account", true, &[]),
+    spec(dynamodb::DESCRIBE_STREAM, "table", true, &[]),
+    spec(dynamodb::GET_SHARD_ITERATOR, "table", true, &[]),
+    spec(dynamodb::GET_RECORDS, "table", true, &[]),
     // vector + gamjavector
     spec(vector::QUERY, "index", true, &[]),
     spec(vector::QUERY_VECTORS, "index", true, &[]),
@@ -231,14 +239,14 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(sts::GET_CALLER_IDENTITY, "account", true, &[]),
     // iam
     spec("iam:CreateNamespace", "namespace", false, &[]),
-    spec("iam:GetNamespace", "namespace", true, &[]),
+    spec(iam::GET_NAMESPACE, "namespace", true, &[]),
     spec("iam:ListNamespaces", "account", true, &[]),
     spec("iam:UpdateNamespace", "namespace", false, &[]),
     spec("iam:DeleteNamespace", "namespace", false, &[]),
     spec("iam:PutNamespaceBoundary", "namespace", false, &[]),
     spec("iam:DeleteNamespaceBoundary", "namespace", false, &[]),
     spec("iam:CreatePolicy", "policy", false, &[]),
-    spec("iam:GetPolicy", "policy", true, &[]),
+    spec(iam::GET_POLICY, "policy", true, &[]),
     spec("iam:ListPolicies", "namespace", true, &[]),
     spec("iam:UpdatePolicy", "policy", false, &[]),
     spec("iam:DeletePolicy", "policy", false, &[]),
@@ -249,6 +257,7 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec("iam:DeleteRole", "role", false, &[]),
     spec("iam:AttachRolePolicy", "role", false, &[]),
     spec("iam:DetachRolePolicy", "role", false, &[]),
+    spec(iam::GET_ROLE_POLICY, "role", true, &[]),
     spec("iam:PutRolePolicy", "role", false, &[]),
     spec("iam:DeleteRolePolicy", "role", false, &[]),
     spec(
@@ -272,6 +281,8 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(iam::MANAGE_EMAIL_SETTINGS, "idp", false, &[]),
     spec(iam::SIMULATE_PRINCIPAL_POLICY, "role", true, &[]),
     spec("iam:GetAccountSummary", "account", true, &[]),
+    spec(iam::LIST_ACCESS_DENIALS, "denial", true, &[]),
+    spec(iam::GET_ACCESS_DENIAL, "denial", true, &[]),
     // registry
     spec("registry:Discover", "registry", true, &[]),
     spec("registry:Catalog", "registry", true, &[]),

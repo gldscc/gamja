@@ -11,7 +11,7 @@ impl TableWriteTx {
     /// Encodes all staged puts and deletes into a `TKV1` batch payload.
     pub fn encode_tkv1(&self) -> Result<Vec<u8>> {
         let ops = self.staged.iter().map(|(key, val)| match val {
-            StagedValue::Put(bytes) => TableKvOp::Put(key.as_slice(), bytes.as_slice()),
+            StagedValue::Put { bytes, .. } => TableKvOp::Put(key.as_slice(), bytes.as_slice()),
             StagedValue::Delete => TableKvOp::Delete(key.as_slice()),
         });
         encode_tkv1_ops(ops, self.estimated_bytes)
@@ -29,13 +29,13 @@ impl TableWriteTx {
             let mut ops = Vec::with_capacity(self.staged.len());
             for (key, val) in &self.staged {
                 match val {
-                    StagedValue::Put(bytes) => ops.push(KvOp::Put(key, bytes)),
+                    StagedValue::Put { bytes, .. } => ops.push(KvOp::Put(key, bytes)),
                     StagedValue::Delete => ops.push(KvOp::Delete(key)),
                 }
             }
             return store.commit_kv_ops(&ops, timeout);
         }
-        self.apply_to_store_cow(store, timeout)
+        store.local_cow_transaction_wait(timeout, |tx| self.stage_cow(tx))
     }
 
     /// Applies all staged mutations via [`Store::transaction_wait`] (CoW B+Tree commit).
@@ -46,20 +46,25 @@ impl TableWriteTx {
         if self.staged.is_empty() {
             return Ok(());
         }
-        store.transaction_wait(timeout, |tx| {
-            for (key, val) in &self.staged {
-                match val {
-                    StagedValue::Put(bytes) => tx.put(key, bytes)?,
-                    StagedValue::Delete => tx.delete(key)?,
-                }
+        store.transaction_wait(timeout, |tx| self.stage_cow(tx))
+    }
+
+    fn stage_cow(&self, tx: &mut volume::Transaction<'_>) -> Result<()> {
+        for (key, val) in &self.staged {
+            match val {
+                StagedValue::Put { bytes, .. } => tx.put(key, bytes)?,
+                StagedValue::Delete => tx.delete(key)?,
             }
-            Ok(())
-        })
+        }
+        Ok(())
     }
 }
 
 pub(super) fn is_cow_gen_key(key: &[u8]) -> bool {
-    key.starts_with(br_keys::HIST) || key.starts_with(br_keys::PIN) || key == br_keys::MAIN_LAST_GEN
+    key.starts_with(br_keys::HIST)
+        || key.starts_with(br_keys::HIST_GEN)
+        || key.starts_with(br_keys::PIN)
+        || key == br_keys::MAIN_LAST_GEN
 }
 
 fn check_key_len(key: &[u8], label: &str) -> Result<()> {
@@ -104,7 +109,7 @@ pub(super) fn entry_wire_len(key: &[u8], value: &StagedValue) -> usize {
 
 pub(super) fn entry_wire_len_parts(key_len: usize, value: &StagedValue) -> usize {
     match value {
-        StagedValue::Put(v) => 1 + 4 + key_len + 4 + v.len(),
+        StagedValue::Put { bytes, .. } => 1 + 4 + key_len + 4 + bytes.len(),
         StagedValue::Delete => 1 + 4 + key_len,
     }
 }

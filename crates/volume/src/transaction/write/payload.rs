@@ -1,5 +1,5 @@
 use super::Transaction;
-use super::writer::count_append;
+use super::writer::{appended_budget_exhausted, count_append};
 use crate::{Address, Error, Result};
 impl Transaction<'_> {
     pub fn append_bytes(&mut self, bytes: &[u8]) -> Result<Address> {
@@ -13,6 +13,7 @@ impl Transaction<'_> {
                 &mut transaction.appended_bytes,
                 bytes.len(),
                 transaction.inner.budget.limits().max_write_bytes,
+                appended_budget_exhausted,
             )?;
             let address = transaction.group.append_bytes(bytes)?;
             transaction.dirty = true;

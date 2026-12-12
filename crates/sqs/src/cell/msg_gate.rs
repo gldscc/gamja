@@ -3,8 +3,10 @@
 //! Canonical lock order across `QueueRuntime`:
 //! `write_fence` -> (`fifo_publish` | `msg_ops`) -> `cells[cell_idx]` -> `wheel`.
 //!
-//! - `send_message` acquires `write_fence.read` -> optional `fifo_publish` -> `cells[cell_idx]`
-//!   -> `wheel` and never acquires `msg_ops`.
+//! - `send_message` acquires `write_fence.read` -> `fifo_publish` (FIFO) or
+//!   `msg_ops(cell_idx, seq)` (Standard) -> `cells[cell_idx]` -> `wheel`.
+//!   Standard holds the message gate through commit and runtime publication, so an exact
+//!   cursor receive cannot reserve a committed row before its sender publishes it.
 //! - `delete_message`, `change_visibility`, `handle_visibility_expire`, `try_receive` (per popped
 //!   message), and DLQ redrive (`load_dlq_payload` / `remove_after_dlq_move` / `abort_dlq_move`)
 //!   acquire `write_fence.read` -> `msg_ops(cell_idx, seq)` -> `cells[cell_idx]` -> `wheel` and

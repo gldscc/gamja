@@ -8,6 +8,7 @@ mod apply;
 mod commands;
 mod queries;
 mod queries_ops;
+mod queries_topology;
 mod replica_term_policy;
 mod replication;
 mod snapshot;
@@ -23,8 +24,9 @@ mod tests;
 pub(crate) use apply::ops::preserve_hook_secret;
 pub use commands::{
     AdvanceClusterEpochCmd, AgentRoleUpdate, ApplyOutcome, ClientDedupRecord, CommandDomain,
-    ControllerCommand, DeduplicatedCommand, RaftMeta, RecordPromotionAuditCmd, RejectedKind,
-    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    ControllerCommand, CreateGenerationTableCmd, DeduplicatedCommand, RaftMeta,
+    RecordPromotionAuditCmd, RejectedKind, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd,
+    RotateScimTokenCmd, StoredExternalAuthConfig, StoredGenerationTable, TableSchemaPublication,
     TableSplitOp, TableSplitPhase,
 };
 pub(crate) use replica_term_policy::{PrimaryClaimOutcome, ReplicaTermPolicy};
@@ -96,6 +98,8 @@ pub(crate) const AUDIT_LOG_TABLE: TypedStoreTable<AuditEntry> =
 pub(super) const AUDIT_LOG: TableDefinition<&[u8], &[u8]> = AUDIT_LOG_TABLE.def();
 pub(super) const TABLE_CATALOG_TABLE: TypedStoreTable<TableSchema> =
     TypedStoreTable::new("table_catalog", "corrupt table_catalog record");
+pub(super) const TABLE_GENERATIONS_TABLE: TypedStoreTable<StoredGenerationTable> =
+    TypedStoreTable::new("table_generations", "corrupt table_generations record");
 pub(super) const PARTITION_DIRECTORIES_TABLE: TypedStoreTable<PartitionDirectorySnapshot> =
     TypedStoreTable::new(
         "partition_directories",
@@ -106,6 +110,11 @@ pub(super) const PLATFORM_TABLE_IDS_TABLE: TypedStoreTable<PlatformTableIdRecord
     TypedStoreTable::new("platform_table_ids", "corrupt platform_table_ids record");
 pub(super) const TABLE_SPLIT_OPS_TABLE: TypedStoreTable<TableSplitOp> =
     TypedStoreTable::new("table_split_ops", "corrupt table_split_ops record");
+pub(super) const TABLE_SCHEMA_PUBLICATIONS_TABLE: TypedStoreTable<TableSchemaPublication> =
+    TypedStoreTable::new(
+        "table_schema_publications",
+        "corrupt table_schema_publications record",
+    );
 pub(super) const PLACEMENT_POLICIES_TABLE: TypedStoreTable<PlacementPolicyRecord> =
     TypedStoreTable::new("placement_policies", "corrupt placement_policies record");
 pub(super) const OUTBOX_EVENTS_TABLE: TypedStoreTable<OutboxEventRecord> =
@@ -216,8 +225,10 @@ impl ControllerStore {
         tx.open_table(JOIN_TOKENS_TABLE.def())?;
         tx.open_table(AUDIT_LOG_TABLE.def())?;
         tx.open_table(TABLE_CATALOG_TABLE.def())?;
+        tx.open_table(TABLE_GENERATIONS_TABLE.def())?;
         tx.open_table(PARTITION_DIRECTORIES_TABLE.def())?;
         tx.open_table(TABLE_SPLIT_OPS_TABLE.def())?;
+        tx.open_table(TABLE_SCHEMA_PUBLICATIONS_TABLE.def())?;
         tx.open_table(PLATFORM_TABLE_IDS_TABLE.def())?;
         tx.open_table(PLACEMENT_POLICIES_TABLE.def())?;
         tx.open_table(OUTBOX_EVENTS_TABLE.def())?;

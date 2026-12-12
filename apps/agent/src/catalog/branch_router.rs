@@ -8,11 +8,11 @@ use crate::runtime::microstore_routing::MicroStoreTableRouter;
 use contracts::{
     block::VolumeId,
     branch::{
-        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, CreateBranchReq,
-        DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        AsOfPoint, BranchDiffEntry, BranchId, BranchRef, BranchScope, BranchSelector,
+        CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
     },
     containers::{Directory, Kind as ContainerKind},
-    table::TableName,
+    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
 };
 use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{MicroStoreRouter, MicroStoreShard};
@@ -119,6 +119,37 @@ impl MicroStoreBranchRouter {
         Err(Error::NotFound)
     }
 
+    /// Pin a generation fork on the shard that owns the resolved table incarnation.
+    pub(super) fn create_generation_branch(
+        &self,
+        req: &CreateBranchReq,
+        table_id: contracts::table::TableId,
+    ) -> Result<BranchRef> {
+        if self.get_branch(&req.branch_id)?.is_some() {
+            return Err(Error::conflict(format!(
+                "branch '{}' already exists",
+                req.branch_id
+            )));
+        }
+        let owner = self
+            .router
+            .shard_for_key_healthy(&table_id.0.to_be_bytes())?;
+        if let Some(parent) = req
+            .parent_branch
+            .as_ref()
+            .filter(|parent| !parent.is_main())
+            && self.shard_for_branch(parent)?.shard_id != owner.shard_id
+        {
+            return Err(Error::conflict(
+                "fork generation and parent branch occupy different shards",
+            ));
+        }
+        let created = owner.branch_store().create_branch(req)?;
+        self.branch_shards
+            .insert(created.branch_id.as_str().to_owned(), owner.shard_id);
+        Ok(created)
+    }
+
     pub fn list_branches(&self, scope: Option<&BranchScope>) -> Result<Vec<BranchRef>> {
         let mut by_id = BTreeMap::new();
         for shard in self.router.healthy_shards() {
@@ -156,6 +187,52 @@ impl MicroStoreBranchRouter {
             }
         }
         Ok(None)
+    }
+
+    pub(super) fn describe_table(
+        &self,
+        ctx: &TableBranchContext,
+        table_name: &str,
+    ) -> BranchTableRpcResp {
+        match self.resolve_table_schema(ctx, table_name) {
+            Ok(schema) => BranchTableRpcResp::TableSchema(Box::new(schema)),
+            Err(err) => BranchTableRpcResp::Err(BranchRpcError::from_model(&err)),
+        }
+    }
+
+    pub(super) fn resolve_table_schema(
+        &self,
+        ctx: &TableBranchContext,
+        table_name: &str,
+    ) -> Result<TableSchema> {
+        let name = TableName::parse(table_name)?;
+        let mut selector = BranchSelector {
+            branch_name: ctx.branch_name.clone(),
+            as_of_ms: ctx.as_of_ms,
+        };
+        if let Some(branch_id) = selector.branch_id()?.filter(|id| !id.is_main()) {
+            // A named branch always uses the catalog binding captured at its fork.
+            // AsOfMs on the data operation selects which rows to read.
+            selector.as_of_ms = None;
+            let shard = self.shard_for_branch(&branch_id)?;
+            return self
+                .table_router
+                .get_table_schema_on_shard(&shard, &name, &selector);
+        }
+        if selector.is_main_latest() {
+            return Err(Error::InvalidArgument(
+                "DescribeTable requires a branch or an as-of timestamp".into(),
+            ));
+        }
+        for shard in self.router.healthy_shards() {
+            if let Some(schema) = lookup_or_missing(
+                self.table_router
+                    .get_table_schema_on_shard(&shard, &name, &selector),
+            )? {
+                return Ok(schema);
+            }
+        }
+        Err(Error::NotFound)
     }
 
     pub fn resolve_as_of(&self, as_of: AsOfPoint) -> Result<u64> {

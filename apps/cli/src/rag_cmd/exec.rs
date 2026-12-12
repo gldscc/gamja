@@ -76,5 +76,34 @@ pub(super) fn execute(conn: &ConnectionFlags, cmd: ParsedRagCommand) -> Result<(
             })),
             _ => Err(unexpected_reply("Unit")),
         },
+        RagAction::BucketPut(req) => {
+            match client.call(&AutoRagRpcReq::PutBucketAutoIndex(*req))? {
+                AutoRagRpcResp::BucketAutoIndexStatus(status) => format.present(&status),
+                _ => Err(unexpected_reply("BucketAutoIndexStatus")),
+            }
+        }
+        RagAction::BucketStatus { bucket } => {
+            match client.call(&AutoRagRpcReq::GetBucketAutoIndex { bucket })? {
+                AutoRagRpcResp::BucketAutoIndexStatus(status) => format.present(&status),
+                _ => Err(unexpected_reply("BucketAutoIndexStatus")),
+            }
+        }
+        RagAction::BucketReconcile { bucket } => {
+            match client.call(&AutoRagRpcReq::ReconcileBucketAutoIndex { bucket })? {
+                AutoRagRpcResp::ReconcileBucketAutoIndex(report) => format.present(&report),
+                _ => Err(unexpected_reply("ReconcileBucketAutoIndex")),
+            }
+        }
+        RagAction::BucketDelete { bucket } => {
+            match client.call(&AutoRagRpcReq::DeleteBucketAutoIndex {
+                bucket: bucket.clone(),
+            })? {
+                AutoRagRpcResp::Unit => format.present(&json!({
+                    "deleted": true,
+                    "bucket": bucket,
+                })),
+                _ => Err(unexpected_reply("Unit")),
+            }
+        }
     }
 }

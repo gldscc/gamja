@@ -2,11 +2,15 @@
 
 use super::{
     AccessMode, TableOpSpec, TableScope, TargetOp, batch, handle_create_table, handle_delete_table,
-    handle_describe_table, handle_list_tables, item, scan, transact, transact_get,
+    handle_describe_table, handle_list_tables, handle_update_table, item, scan, transact,
+    transact_get,
 };
 use crate::{
-    error::DynamoError,
+    error::{DynamoError, DynamoErrorCode},
     leading_keys,
+    streams::{
+        handle_describe_stream, handle_get_records, handle_get_shard_iterator, handle_list_streams,
+    },
     vector::{
         handle_target_compact_vectors, handle_target_hybrid_search, handle_target_multivec_search,
         handle_target_query_vectors,
@@ -232,6 +236,93 @@ pub const TABLE_OP_SPECS: &[TableOpSpec] = &[
         leading_keys: leading_keys::no_leading_keys,
         dispatch: |ctx, body| {
             handle_target_multivec_search(body, ctx.executor, ctx.vector_backend, ctx.admission)
+        },
+    },
+    TableOpSpec {
+        op: TargetOp::UpdateTable,
+        targets: &["DynamoDB_20120810.UpdateTable"],
+        iam_action: ddb_act::UPDATE_TABLE,
+        access_mode: AccessMode::Write,
+        table_scope: TableScope::SingleTableName,
+        max_item_bytes: None,
+        validate_items: no_item_size_check,
+        leading_keys: leading_keys::no_leading_keys,
+        dispatch: |ctx, body| handle_update_table(body, ctx.control),
+    },
+    TableOpSpec {
+        op: TargetOp::ListStreams,
+        targets: &["DynamoDBStreams_20120810.ListStreams"],
+        iam_action: ddb_act::LIST_STREAMS,
+        access_mode: AccessMode::Read,
+        table_scope: TableScope::None,
+        max_item_bytes: None,
+        validate_items: no_item_size_check,
+        leading_keys: leading_keys::no_leading_keys,
+        dispatch: |ctx, body| {
+            let sctx = ctx.streams.ok_or_else(|| {
+                DynamoError::new(
+                    DynamoErrorCode::InternalServerError,
+                    "streams dispatch context unavailable",
+                )
+            })?;
+            handle_list_streams(body, ctx.control, ctx.executor, sctx)
+        },
+    },
+    TableOpSpec {
+        op: TargetOp::DescribeStream,
+        targets: &["DynamoDBStreams_20120810.DescribeStream"],
+        iam_action: ddb_act::DESCRIBE_STREAM,
+        access_mode: AccessMode::Read,
+        table_scope: TableScope::None,
+        max_item_bytes: None,
+        validate_items: no_item_size_check,
+        leading_keys: leading_keys::no_leading_keys,
+        dispatch: |ctx, body| {
+            let sctx = ctx.streams.ok_or_else(|| {
+                DynamoError::new(
+                    DynamoErrorCode::InternalServerError,
+                    "streams dispatch context unavailable",
+                )
+            })?;
+            handle_describe_stream(body, ctx.control, ctx.executor, sctx)
+        },
+    },
+    TableOpSpec {
+        op: TargetOp::GetShardIterator,
+        targets: &["DynamoDBStreams_20120810.GetShardIterator"],
+        iam_action: ddb_act::GET_SHARD_ITERATOR,
+        access_mode: AccessMode::Read,
+        table_scope: TableScope::None,
+        max_item_bytes: None,
+        validate_items: no_item_size_check,
+        leading_keys: leading_keys::no_leading_keys,
+        dispatch: |ctx, body| {
+            let sctx = ctx.streams.ok_or_else(|| {
+                DynamoError::new(
+                    DynamoErrorCode::InternalServerError,
+                    "streams dispatch context unavailable",
+                )
+            })?;
+            handle_get_shard_iterator(body, ctx.control, ctx.executor, sctx)
+        },
+    },
+    TableOpSpec {
+        op: TargetOp::GetRecords,
+        targets: &["DynamoDBStreams_20120810.GetRecords"],
+        iam_action: ddb_act::GET_RECORDS,
+        access_mode: AccessMode::Read,
+        table_scope: TableScope::None,
+        max_item_bytes: None,
+        validate_items: no_item_size_check,
+        leading_keys: leading_keys::no_leading_keys,
+        dispatch: |ctx, body| {
+            let sctx = ctx.streams.ok_or_else(|| {
+                DynamoError::new(
+                    DynamoErrorCode::InternalServerError,
+                    "streams dispatch context unavailable",
+                )
+            })?;
+            handle_get_records(body, ctx.control, ctx.executor, sctx)
         },
     },
 ];

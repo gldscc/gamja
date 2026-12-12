@@ -24,15 +24,18 @@ use contracts::{
     branch::AsOfPoint,
     rdb::{
         RdbBatchExecuteResp, RdbBeginTxResp, RdbCommandTag, RdbCopyOutResp, RdbError, RdbFuture,
-        RdbIsolationLevel, RdbOutboxMessage, RdbPort, RdbQueryResult, RdbResult, RdbRoleAuthInfo,
-        RdbSessionContext, RdbTxId, RdbValue,
+        RdbIsolationLevel, RdbOutboxMessage, RdbPort, RdbQueryResult, RdbResult, RdbResultCap,
+        RdbRoleAuthInfo, RdbSessionContext, RdbTxId, RdbValue,
     },
     slab::SlabPort,
     sqs::SqsPort,
     table::PlatformTableClient,
 };
 use model::time::{Clock, SystemClock};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use volume::Store;
 
 /// Default ceiling on materialized query working memory per statement (`64 MiB`).
@@ -76,6 +79,7 @@ pub struct RdbEngine {
     pub(crate) vector_indexes: Arc<VectorIndexRegistry>,
     pub(crate) outbox: Option<OutboxDelivery>,
     pub(crate) config: RdbConfig,
+    pub(crate) rows_scanned: AtomicU64,
 }
 
 /// Decoded row `(row_key, raw_tuple_bytes, decoded_column_values)` from a table scan.
@@ -131,11 +135,17 @@ impl RdbEngine {
             vector_indexes,
             outbox,
             config,
+            rows_scanned: AtomicU64::new(0),
         })
     }
 
     pub fn tx_manager(&self) -> &Arc<TxManager> {
         &self.tx_manager
+    }
+
+    /// Cumulative table rows visited across scan plans executed on this engine.
+    pub fn rows_scanned(&self) -> u64 {
+        self.rows_scanned.load(Ordering::Relaxed)
     }
 
     /// Reap idle-in-transaction abandoned sessions, releasing row locks and TOAST extents.
@@ -310,8 +320,12 @@ impl RdbEngine {
         session: &RdbSessionContext,
         sql: &str,
         params: &[RdbValue],
+        result_cap: Option<RdbResultCap>,
     ) -> RdbResult<RdbQueryResult> {
         let _ = self.reap_idle_transactions();
+        if let Some(cap) = result_cap {
+            cap.validate()?;
+        }
         let stmt = parse_sql(sql)?;
         match stmt {
             Statement::Empty => Ok(empty_result(RdbCommandTag::Empty, session.tx_id)),
@@ -387,7 +401,10 @@ impl RdbEngine {
                 self.set_statement_timeout(session, &value, local)
             }
             Statement::Set { .. } => Ok(empty_result(RdbCommandTag::Set, session.tx_id)),
-            stmt => self.execute_data_statement(session, stmt, params).await,
+            stmt => {
+                self.execute_data_statement(session, stmt, params, result_cap)
+                    .await
+            }
         }
     }
 
@@ -426,13 +443,14 @@ impl RdbEngine {
 }
 
 impl RdbPort for RdbEngine {
-    fn execute_statement<'a>(
+    fn execute_statement_capped<'a>(
         &'a self,
         session: &'a RdbSessionContext,
         sql: &'a str,
         params: &'a [RdbValue],
+        result_cap: Option<RdbResultCap>,
     ) -> RdbFuture<'a, RdbQueryResult> {
-        Box::pin(self.exec_statement_inner(session, sql, params))
+        Box::pin(self.exec_statement_inner(session, sql, params, result_cap))
     }
 
     fn batch_execute<'a>(
@@ -444,7 +462,10 @@ impl RdbPort for RdbEngine {
         Box::pin(async move {
             let mut results = Vec::with_capacity(param_sets.len());
             for params in param_sets {
-                results.push(self.exec_statement_inner(session, sql, params).await?);
+                results.push(
+                    self.exec_statement_inner(session, sql, params, None)
+                        .await?,
+                );
             }
             Ok(RdbBatchExecuteResp { results })
         })

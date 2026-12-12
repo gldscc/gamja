@@ -11,7 +11,7 @@ use crate::{
 use contracts::{
     QuarantineSet,
     authz::{
-        AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, Decision, DenyReason, Principal,
+        AuthMethod, AuthenticatedPrincipalSpec, AuthzQuotas, Decision, DenyKind, Principal,
         PrincipalKind,
     },
     iam_actions::{s3, sts},
@@ -231,7 +231,8 @@ fn load_role_bundle_batches_multi_attachment_cross_namespace_role_with_boundary(
         &principal,
         &AuthzRequest::new(s3::PUT_OBJECT, "arn:gamja:s3:::team-a-bucket/file.txt"),
     )?;
-    assert_eq!(deny_by_pb, Decision::Deny(DenyReason::PermissionBoundary));
+    assert_eq!(deny_by_pb.deny_kind(), Some(DenyKind::PermissionBoundary));
+    assert!(deny_by_pb.trace().is_some());
     // Warm effective-set cache hit issues zero BatchGets and only epoch/resource checks.
     assert_eq!(counting.batch_get_calls(), 0);
     Ok(())

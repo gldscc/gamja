@@ -108,6 +108,21 @@ pub struct SendMessageReq {
     pub message_group_id: Option<String>,
 }
 
+/// Internal send with a caller-supplied durable idempotency key.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendMessageByIdReq {
+    pub message: SendMessageReq,
+    pub dedup_id: String,
+}
+
+/// Internal transfer of a claimed source message to its destination queue owner.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendRedrivenMessageReq {
+    pub message: SendMessageReq,
+    pub source_queue_url: String,
+    pub source_message_id: String,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SendMessageResp {
     pub message_id: String,
@@ -371,6 +386,108 @@ pub struct MessageMoveTaskInfo {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ListMessageMoveTasksResp {
     pub results: Vec<MessageMoveTaskInfo>,
+}
+
+/// Internal non-destructive cursor-paginated queue inspection request.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekMessagesReq {
+    pub queue_url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_number_of_messages: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+}
+
+/// One non-destructively inspected queue message together with its opaque position cursor.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekedSqsMessage {
+    pub cursor: String,
+    pub message: SqsMessage,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PeekMessagesResp {
+    pub messages: Vec<PeekedSqsMessage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+}
+
+/// Original source receive metadata copied only by the automatic DLQ transfer.
+const DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP: &str = "GamjaDlqSourceFirstReceiveTimestamp";
+const DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP: &str = "GamjaDlqSourceLastReceiveTimestamp";
+const DLQ_SOURCE_RECEIVE_COUNT: &str = "GamjaDlqSourceReceiveCount";
+const DLQ_SOURCE_SENT_TIMESTAMP: &str = "GamjaDlqSourceSentTimestamp";
+
+/// Original attempt metadata on an automatic, internal queue-to-DLQ transfer.
+/// The destination's ordinary receive counters/timestamps describe a new lifecycle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DlqSourceReceiveMetadata {
+    pub sent_ms: u64,
+    pub attempts: u32,
+    pub first_ms: Option<u64>,
+    pub last_ms: Option<u64>,
+}
+
+impl DlqSourceReceiveMetadata {
+    pub fn attribute_names() -> Vec<String> {
+        [
+            DLQ_SOURCE_SENT_TIMESTAMP,
+            DLQ_SOURCE_RECEIVE_COUNT,
+            DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP,
+            DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP,
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    pub fn from_attributes(attrs: &BTreeMap<String, String>) -> Option<Self> {
+        let timestamp = |name| attrs.get(name).and_then(|v| v.parse::<u64>().ok());
+        Some(Self {
+            sent_ms: timestamp(DLQ_SOURCE_SENT_TIMESTAMP)?,
+            attempts: attrs.get(DLQ_SOURCE_RECEIVE_COUNT)?.parse().ok()?,
+            first_ms: timestamp(DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP),
+            last_ms: timestamp(DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP),
+        })
+    }
+
+    pub fn insert_system_attributes(self, attrs: &mut BTreeMap<String, SqsMessageAttributeValue>) {
+        for (name, value) in [
+            (DLQ_SOURCE_SENT_TIMESTAMP, Some(self.sent_ms)),
+            (DLQ_SOURCE_RECEIVE_COUNT, Some(u64::from(self.attempts))),
+            (DLQ_SOURCE_FIRST_RECEIVE_TIMESTAMP, self.first_ms),
+            (DLQ_SOURCE_LAST_RECEIVE_TIMESTAMP, self.last_ms),
+        ] {
+            if let Some(value) = value {
+                attrs.insert(
+                    name.into(),
+                    SqsMessageAttributeValue {
+                        data_type: "String".into(),
+                        string_value: Some(value.to_string()),
+                        ..Default::default()
+                    },
+                );
+            }
+        }
+    }
+}
+
+/// Internal exclusive claim of a previously peeked message by exact cursor and message ID.
+/// Routed strictly to the source queue's owner; callers deliver to the destination queue's
+/// owner via `SendMessage` before deleting (or releasing via `ChangeMessageVisibility(0)`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimMessageByCursorReq {
+    pub queue_url: String,
+    pub cursor: String,
+    pub message_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visibility_timeout: Option<u32>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimMessageByCursorResp {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<SqsMessage>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

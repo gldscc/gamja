@@ -50,6 +50,7 @@ pub(super) struct AgentIdentity {
 /// Owned data-plane storage engines, catalogs, and replication handles.
 pub(super) struct DataPlaneHandles {
     pub(super) microstore: Arc<MicroStoreRouter>,
+    pub(super) id_vault_client: Option<gateway_kit::http::IdVaultStsClient>,
     pub(super) catalog: Option<Arc<Catalog>>,
     pub(super) root_files: Option<Arc<pool::Files>>,
     pub(super) block_admin: Option<Arc<MicroStoreBlockStripeAdmin>>,
@@ -88,6 +89,21 @@ pub struct AgentNode {
 }
 
 impl AgentNode {
+    /// The single peer client used for Auto-RAG credentials. Missing configuration is a
+    /// per-policy credential failure, not a process startup failure.
+    pub fn id_vault_client(
+        &self,
+    ) -> std::result::Result<
+        &gateway_kit::http::IdVaultStsClient,
+        transport::public_client::credentials::CredentialError,
+    > {
+        self.data.id_vault_client.as_ref().ok_or(
+            transport::public_client::credentials::CredentialError::Configuration(
+                "id-vault endpoint is not configured",
+            ),
+        )
+    }
+
     fn replication_ref(&self) -> Result<&Arc<ReplicationCluster>> {
         self.data
             .replication

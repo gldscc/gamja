@@ -16,7 +16,7 @@ fn default_session_secs() -> u64 {
 }
 
 /// Policy document accepted either as an inline JSON object/map or a JSON string.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum PolicyDocInput {
     JsonString(String),

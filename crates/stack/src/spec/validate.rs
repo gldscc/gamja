@@ -1,0 +1,591 @@
+use super::{
+    FunctionSpec, NamedTableSpec, PolicyDocument, SecretRef, StackSpec, TableOwnership,
+    TriggerSource, Trust, graph::Graph,
+};
+use contracts::{
+    authz::{validate_policy_name, validate_role_name},
+    sqs::{is_system_queue_name, validate_queue_name},
+    table::{MAX_TABLE_NAME_BYTES, TableName, is_platform_table_name},
+    validation::{
+        validate_bucket_name, validate_identifier, validate_identifier_with, validate_segment_id,
+    },
+};
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{borrow::Cow, collections::BTreeSet, fmt, sync::LazyLock};
+
+pub const MAX_RESOURCES: usize = 500;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub enum SpecErrorKind {
+    Parse,
+    InputTooLarge,
+    InvalidName,
+    InvalidTable,
+    InvalidPolicy,
+    InvalidSecretRef,
+    UnresolvedReference,
+    DependencyCycle,
+    TooManyResources,
+    DuplicateTrigger,
+    EnvSecretConflict,
+    PlaintextSecret,
+    UnresolvedSecret,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SpecError {
+    /// RFC 6901 pointer, including escaped map keys; the empty string denotes the root.
+    pub path: String,
+    pub kind: SpecErrorKind,
+    pub message: String,
+}
+
+impl SpecError {
+    pub(super) fn new(path: &str, kind: SpecErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            path: path.to_owned(),
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for SpecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
+    }
+}
+
+impl std::error::Error for SpecError {}
+
+/// A validated snapshot, not a mutable borrow which could invalidate the proof.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ValidatedStack(StackSpec);
+
+impl ValidatedStack {
+    pub fn as_spec(&self) -> &StackSpec {
+        &self.0
+    }
+
+    pub fn into_spec(self) -> StackSpec {
+        self.0
+    }
+}
+
+pub(super) fn pointer(parent: &str, field: &str) -> String {
+    format!("{parent}/{}", field.replace('~', "~0").replace('/', "~1"))
+}
+
+#[derive(Default)]
+struct Validator {
+    errors: Vec<SpecError>,
+    graph: Graph,
+    count: usize,
+}
+
+impl Validator {
+    fn error(&mut self, path: &str, kind: SpecErrorKind, message: impl Into<String>) {
+        self.errors.push(SpecError::new(path, kind, message));
+    }
+
+    fn name(
+        &mut self,
+        logical: &str,
+        physical: Option<&str>,
+        path: &str,
+        valid: impl FnOnce(&str) -> bool,
+    ) {
+        // A logical name is used only as the local address. A physical override
+        // must obey the kind-specific name rules independently.
+        // Permit the union of public resource name characters in logical
+        // addresses, including IAM names and 255-byte table names. The
+        // effective physical name is checked against its specific kind.
+        if validate_identifier_with(
+            logical,
+            1,
+            MAX_TABLE_NAME_BYTES,
+            b"+=,@",
+            "invalid logical name",
+        )
+        .is_err()
+        {
+            self.error(path, SpecErrorKind::InvalidName, "invalid logical name");
+        }
+        if !valid(physical.unwrap_or(logical)) {
+            let name_path = if physical.is_some() {
+                pointer(path, "name")
+            } else {
+                path.to_owned()
+            };
+            self.error(
+                &name_path,
+                SpecErrorKind::InvalidName,
+                "invalid physical name for resource kind",
+            );
+        }
+    }
+
+    fn resource(&mut self, parent: &str, logical: &str) -> String {
+        let path = pointer(parent, logical);
+        self.count += 1;
+        self.graph.add(&path);
+        path
+    }
+
+    fn reference(&mut self, owner: Option<&str>, kind: &str, logical: &str, path: &str) {
+        self.graph.reference(owner, kind, logical, path);
+    }
+
+    fn secret(&mut self, secret: &SecretRef, path: &str) {
+        if let SecretRef::KubernetesSecret { secret_key_ref } = secret {
+            let base = pointer(path, "secretKeyRef");
+            if secret_key_ref.name.is_empty() {
+                self.error(
+                    &pointer(&base, "name"),
+                    SpecErrorKind::InvalidSecretRef,
+                    "secret name is required",
+                );
+            }
+            if secret_key_ref.key.is_empty() {
+                self.error(
+                    &pointer(&base, "key"),
+                    SpecErrorKind::InvalidSecretRef,
+                    "secret key is required",
+                );
+            }
+        }
+    }
+
+    fn policy(&mut self, policy: &PolicyDocument, path: &str, owner: &str) {
+        let inline = matches!(policy, PolicyDocument::Object(_));
+        let document = match policy {
+            PolicyDocument::Object(value) => Cow::Borrowed(value),
+            PolicyDocument::JsonString(raw) => match serde_json::from_str::<Value>(raw) {
+                Ok(value) => Cow::Owned(value),
+                Err(_) => {
+                    self.error(
+                        path,
+                        SpecErrorKind::InvalidPolicy,
+                        "policy must be a JSON document",
+                    );
+                    return;
+                }
+            },
+        };
+        let Some(object) = document.as_object() else {
+            self.error(
+                path,
+                SpecErrorKind::InvalidPolicy,
+                "policy must be a JSON object",
+            );
+            return;
+        };
+        // IAM compiles the document after logical resource tokens have been
+        // resolved in S11. Only inspect the documented Resource positions here.
+        // The JSON pointer for a serialized JSON document is the containing
+        // string field itself; its internal keys are not wire-level fields.
+        let statements = if inline {
+            pointer(path, "Statement")
+        } else {
+            path.to_owned()
+        };
+        match object.get("Statement") {
+            Some(Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    let item_path = if inline {
+                        pointer(&statements, &index.to_string())
+                    } else {
+                        statements.clone()
+                    };
+                    self.statement(item, &item_path, owner, inline);
+                }
+            }
+            Some(item) => self.statement(item, &statements, owner, inline),
+            None => {}
+        }
+    }
+
+    fn statement(&mut self, statement: &Value, path: &str, owner: &str, inline: bool) {
+        let resource_path = if inline {
+            pointer(path, "Resource")
+        } else {
+            path.to_owned()
+        };
+        match statement.get("Resource") {
+            Some(Value::String(raw)) => self.policy_ref(raw, &resource_path, owner),
+            Some(Value::Array(items)) => {
+                for (index, item) in items.iter().enumerate() {
+                    if let Some(raw) = item.as_str() {
+                        let item_path = if inline {
+                            pointer(&resource_path, &index.to_string())
+                        } else {
+                            resource_path.clone()
+                        };
+                        self.policy_ref(raw, &item_path, owner);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn policy_ref(&mut self, raw: &str, path: &str, owner: &str) {
+        let Some(token) = raw.strip_prefix("ref:") else {
+            return;
+        };
+        let token = token.strip_suffix("/*").unwrap_or(token);
+        let Some((kind, logical)) = token.split_once('.') else {
+            self.error(
+                path,
+                SpecErrorKind::UnresolvedReference,
+                "invalid logical policy resource reference",
+            );
+            return;
+        };
+        let collection = match kind {
+            "bucket" => "/buckets",
+            "table" => "/tables",
+            "rdb" => "/rdb",
+            "kv" => "/kv",
+            "queue" => "/queues",
+            "function" => "/functions",
+            "trigger" => "/triggers",
+            "policy" => "/iam/policies",
+            "role" => "/iam/roles",
+            _ => {
+                self.error(
+                    path,
+                    SpecErrorKind::UnresolvedReference,
+                    "unknown logical policy resource kind",
+                );
+                return;
+            }
+        };
+        self.reference(Some(owner), collection, logical, path);
+    }
+
+    fn data_resources(&mut self, spec: &StackSpec) {
+        for (name, bucket) in &spec.buckets {
+            let path = self.resource("/buckets", name);
+            self.name(name, bucket.name.as_deref(), &path, |v| {
+                validate_bucket_name(v).is_ok()
+            });
+            if let Some(policy) = &bucket.policy {
+                // The policy is applied to an existing bucket, not a prerequisite
+                // for creating that bucket. A self-referencing policy is valid.
+                let policy_path = self.resource(&path, "policy");
+                self.reference(Some(&policy_path), "/buckets", name, &policy_path);
+                self.policy(policy, &policy_path, &policy_path);
+            }
+            if bucket.auto_index.is_some() {
+                let index_path = self.resource(&path, "autoIndex");
+                self.reference(Some(&index_path), "/buckets", name, &index_path);
+            }
+        }
+        for (name, table) in &spec.tables {
+            let path = self.resource("/tables", name);
+            self.name(name, table.name.as_deref(), &path, |v| {
+                TableName::validate_str(v).is_ok() && !is_platform_table_name(v)
+            });
+            if table.ownership != TableOwnership::User {
+                self.error(
+                    &pointer(&path, "ownership"),
+                    SpecErrorKind::InvalidTable,
+                    "stack tables must be user-owned",
+                );
+            }
+            let contract =
+                contracts::table::TableSpec::from(NamedTableSpec(name.clone(), table.clone()));
+            if let Err(error) = contract.validate() {
+                self.error(&path, SpecErrorKind::InvalidTable, error.to_string());
+            }
+        }
+        for (name, database) in &spec.rdb {
+            let path = self.resource("/rdb", name);
+            self.name(name, database.name.as_deref(), &path, |v| {
+                validate_segment_id(v).is_ok()
+            });
+            self.secret(&database.admin_secret, &pointer(&path, "adminSecret"));
+            let roles_path = pointer(&path, "roles");
+            for (role_name, role) in &database.roles {
+                let role_path = self.resource(&roles_path, role_name);
+                self.reference(Some(&role_path), "/rdb", name, &role_path);
+                if validate_segment_id(role_name).is_err() {
+                    self.error(
+                        &role_path,
+                        SpecErrorKind::InvalidName,
+                        "invalid database role name",
+                    );
+                }
+                if let Some(secret) = &role.password {
+                    self.secret(secret, &pointer(&role_path, "password"));
+                }
+                for (index, parent) in role.member_of.iter().enumerate() {
+                    let member_path = pointer(&pointer(&role_path, "memberOf"), &index.to_string());
+                    self.reference(Some(&role_path), &roles_path, parent, &member_path);
+                }
+            }
+        }
+        for (name, cluster) in &spec.kv {
+            let path = self.resource("/kv", name);
+            self.name(name, cluster.name.as_deref(), &path, |v| {
+                simple_name(v, 63) && v.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            });
+        }
+        for (name, queue) in &spec.queues {
+            let path = self.resource("/queues", name);
+            self.name(name, queue.name.as_deref(), &path, |v| {
+                !is_system_queue_name(v) && validate_queue_name(v, queue.fifo).is_ok()
+            });
+        }
+    }
+
+    fn execution_resources(&mut self, spec: &StackSpec) {
+        for (name, function) in &spec.functions {
+            let path = self.resource("/functions", name);
+            self.name(name, function.name.as_deref(), &path, |v| {
+                simple_name(v, 64)
+            });
+            if let Some(role) = &function.role {
+                self.reference(Some(&path), "/iam/roles", role, &pointer(&path, "role"));
+            }
+            self.function_secrets(function, &path);
+        }
+        let mut seen = BTreeSet::new();
+        for (name, trigger) in &spec.triggers {
+            let path = self.resource("/triggers", name);
+            self.name(name, trigger.name.as_deref(), &path, |v| {
+                validate_segment_id(v).is_ok()
+            });
+            self.reference(
+                Some(&path),
+                "/functions",
+                &trigger.function,
+                &pointer(&path, "function"),
+            );
+            if let Some(queue) = &trigger.on_failure {
+                self.reference(Some(&path), "/queues", queue, &pointer(&path, "onFailure"));
+            }
+            let source_path = pointer(&path, "source");
+            match &trigger.source {
+                TriggerSource::Sqs { queue } => self.reference(
+                    Some(&path),
+                    "/queues",
+                    queue,
+                    &pointer(&pointer(&source_path, "sqs"), "queue"),
+                ),
+                TriggerSource::S3 { bucket, .. } => self.reference(
+                    Some(&path),
+                    "/buckets",
+                    bucket,
+                    &pointer(&pointer(&source_path, "s3"), "bucket"),
+                ),
+                TriggerSource::TableStream { table, .. } => self.reference(
+                    Some(&path),
+                    "/tables",
+                    table,
+                    &pointer(&pointer(&source_path, "tableStream"), "table"),
+                ),
+                TriggerSource::Schedule { .. } => {}
+            }
+            // Deduplicate by actual event-source mapping identity (physical
+            // source/target names, excluding non-identifying source config such
+            // as table-stream starting position). Event subscriptions are sets.
+            let physical_function = spec
+                .functions
+                .get(&trigger.function)
+                .and_then(|f| f.name.as_deref())
+                .unwrap_or(&trigger.function);
+            let source_identity = trigger_source_identity(spec, &trigger.source);
+            if !seen.insert((source_identity, physical_function)) {
+                self.error(
+                    &source_path,
+                    SpecErrorKind::DuplicateTrigger,
+                    "source and function already define a trigger",
+                );
+            }
+        }
+    }
+
+    fn function_secrets(&mut self, function: &FunctionSpec, path: &str) {
+        for (key, value) in &function.env {
+            let env_path = pointer(&pointer(path, "env"), key);
+            if function.secrets.contains_key(key) {
+                self.error(
+                    &env_path,
+                    SpecErrorKind::EnvSecretConflict,
+                    "env and secrets must have disjoint keys",
+                );
+            }
+            if SECRET_KEY.is_match(key) || SECRET_VALUE.is_match(value) {
+                // Do not reflect a credential value in the diagnostic.
+                self.error(
+                    &env_path,
+                    SpecErrorKind::PlaintextSecret,
+                    "use a secret reference instead of plaintext env",
+                );
+            }
+        }
+        for (key, secret) in &function.secrets {
+            self.secret(secret, &pointer(&pointer(path, "secrets"), key));
+        }
+    }
+
+    fn identity_resources(&mut self, spec: &StackSpec) {
+        for (name, policy) in &spec.iam.policies {
+            let path = self.resource("/iam/policies", name);
+            self.name(name, None, &path, |v| validate_policy_name(v).is_ok());
+            self.policy(policy, &path, &path);
+        }
+        for (name, role) in &spec.iam.roles {
+            let path = self.resource("/iam/roles", name);
+            self.name(name, role.name.as_deref(), &path, |v| {
+                validate_role_name(v).is_ok()
+            });
+            if let Trust::Document(policy) = &role.trust {
+                self.policy(
+                    policy,
+                    &pointer(&pointer(&path, "trust"), "document"),
+                    &path,
+                );
+            }
+            for (index, policy) in role.policies.iter().enumerate() {
+                self.reference(
+                    Some(&path),
+                    "/iam/policies",
+                    policy,
+                    &pointer(&pointer(&path, "policies"), &index.to_string()),
+                );
+            }
+        }
+        if let Some(role) = &spec.outputs.app_role {
+            self.reference(None, "/iam/roles", role, "/outputs/appRole");
+        }
+        for (name, secret) in &spec.outputs.export_secrets {
+            self.secret(secret, &pointer("/outputs/exportSecrets", name));
+        }
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum TriggerIdentity<'a> {
+    Sqs {
+        queue: &'a str,
+    },
+    S3 {
+        bucket: &'a str,
+        events: Vec<&'a str>,
+        prefix: Option<&'a str>,
+        suffix: Option<&'a str>,
+    },
+    TableStream {
+        table: &'a str,
+    },
+    Schedule {
+        expression: &'a str,
+    },
+}
+
+fn trigger_source_identity<'a>(
+    spec: &'a StackSpec,
+    source: &'a TriggerSource,
+) -> TriggerIdentity<'a> {
+    match source {
+        TriggerSource::Sqs { queue } => TriggerIdentity::Sqs {
+            queue: spec
+                .queues
+                .get(queue)
+                .and_then(|q| q.name.as_deref())
+                .unwrap_or(queue),
+        },
+        TriggerSource::S3 {
+            bucket,
+            events,
+            prefix,
+            suffix,
+        } => {
+            let mut normalized_events: Vec<&str> = events.iter().map(String::as_str).collect();
+            normalized_events.sort_unstable();
+            normalized_events.dedup();
+            TriggerIdentity::S3 {
+                bucket: spec
+                    .buckets
+                    .get(bucket)
+                    .and_then(|b| b.name.as_deref())
+                    .unwrap_or(bucket),
+                events: normalized_events,
+                prefix: prefix.as_deref(),
+                suffix: suffix.as_deref(),
+            }
+        }
+        TriggerSource::TableStream { table, .. } => TriggerIdentity::TableStream {
+            table: spec
+                .tables
+                .get(table)
+                .and_then(|t| t.name.as_deref())
+                .unwrap_or(table),
+        },
+        TriggerSource::Schedule { expression } => TriggerIdentity::Schedule {
+            expression: expression.as_str(),
+        },
+    }
+}
+
+fn simple_name(name: &str, max: usize) -> bool {
+    !name.contains('.') && validate_identifier(name, max, "invalid resource name").is_ok()
+}
+
+fn regex(pattern: &str) -> Regex {
+    Regex::new(pattern).unwrap_or_else(|_| unreachable!("static secret detection regex"))
+}
+static SECRET_KEY: LazyLock<Regex> =
+    LazyLock::new(|| regex("(?i)secret|password|passwd|token|api_?key|private_?key"));
+static SECRET_VALUE: LazyLock<Regex> =
+    LazyLock::new(|| regex("AKIA[A-Z0-9]{16}|-----BEGIN [A-Z0-9 ]+-----"));
+
+/// Validate all independent stack invariants and collect deterministic diagnostics.
+pub fn validate(spec: &StackSpec) -> Result<ValidatedStack, Vec<SpecError>> {
+    let mut validator = Validator::default();
+    if validate_segment_id(&spec.name).is_err() {
+        validator.error("/name", SpecErrorKind::InvalidName, "invalid stack name");
+    }
+    if let Some(bucket) = &spec.code_bucket
+        && validate_bucket_name(bucket).is_err()
+    {
+        validator.error(
+            "/codeBucket",
+            SpecErrorKind::InvalidName,
+            "invalid code bucket name",
+        );
+    }
+    validator.data_resources(spec);
+    validator.execution_resources(spec);
+    validator.identity_resources(spec);
+    if validator.count > MAX_RESOURCES {
+        validator.error(
+            "",
+            SpecErrorKind::TooManyResources,
+            "stack exceeds 500 resources",
+        );
+    }
+    if super::to_toml(spec).len() > super::MAX_SPEC_BYTES {
+        validator.error(
+            "",
+            SpecErrorKind::InputTooLarge,
+            "canonical stack TOML exceeds 1 MiB",
+        );
+    }
+    validator.graph.check(&mut validator.errors);
+    if validator.errors.is_empty() {
+        let mut validated = spec.clone();
+        super::codec::canonicalize_policies(&mut validated);
+        Ok(ValidatedStack(validated))
+    } else {
+        validator.errors.sort_by(|a, b| a.path.cmp(&b.path));
+        Err(validator.errors)
+    }
+}

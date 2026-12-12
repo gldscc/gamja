@@ -280,3 +280,340 @@ async fn payload_limits_and_json_are_enforced() {
     let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
     assert_eq!(body["errorType"], "Function.ResponseSizeTooLarge");
 }
+
+#[tokio::test]
+async fn dlq_route_and_redrive_iam_and_control_plane_classification() {
+    use function::aws::router::{LambdaRoute, classify_request};
+
+    let h = Harness::new();
+    h.create("fn").await;
+
+    let list_req = with_header(
+        request(Method::POST, "/", json!({"function": "fn"})),
+        "x-amz-target",
+        "GamjaFunction_20260101.ListDeadLetters",
+    );
+    let parsed_list = classify_request(&list_req, REGION, NS).unwrap();
+    assert!(matches!(
+        parsed_list.route(),
+        LambdaRoute::ListDeadLetters(_)
+    ));
+    assert!(parsed_list.route().is_control_plane());
+    assert!(!parsed_list.route().is_mutation());
+    assert_eq!(parsed_list.authorization().action, "lambda:ListDeadLetters");
+    assert_eq!(
+        parsed_list.authorization().resource_arn,
+        "arn:gamja:function:us-east-1:acme:function:fn"
+    );
+
+    let redrive_req = with_header(
+        request(
+            Method::POST,
+            "/",
+            json!({"function": "fn", "max_messages": 5}),
+        ),
+        "x-amz-target",
+        "GamjaFunction_20260101.RedriveDeadLetters",
+    );
+    let parsed_redrive = classify_request(&redrive_req, REGION, NS).unwrap();
+    assert!(matches!(
+        parsed_redrive.route(),
+        LambdaRoute::RedriveDeadLetters(_)
+    ));
+    assert!(parsed_redrive.route().is_control_plane());
+    assert!(parsed_redrive.route().is_mutation());
+    assert_eq!(
+        parsed_redrive.authorization().action,
+        "lambda:RedriveDeadLetters"
+    );
+    assert_eq!(
+        parsed_redrive.authorization().resource_arn,
+        "arn:gamja:function:us-east-1:acme:function:fn"
+    );
+
+    // Unfiltered request targets wildcard function ARN in caller namespace.
+    let unfiltered = with_header(
+        request(Method::POST, "/", json!({})),
+        "x-amz-target",
+        "GamjaFunction_20260101.RedriveDeadLetters",
+    );
+    let parsed_unfiltered = classify_request(&unfiltered, REGION, NS).unwrap();
+    assert_eq!(
+        parsed_unfiltered.authorization().resource_arn,
+        "arn:gamja:function:us-east-1:acme:function:*"
+    );
+
+    // Unknown target fails closed with 404, and max_messages == 0 fails closed with 400.
+    let bad_target = with_header(
+        request(Method::POST, "/", json!({})),
+        "x-amz-target",
+        "GamjaFunction_20260101.DeleteEverything",
+    );
+    h.expect_error(bad_target, 404, "ResourceNotFoundException")
+        .await;
+    let zero_max = with_header(
+        request(Method::POST, "/", json!({"max_messages": 0})),
+        "x-amz-target",
+        "GamjaFunction_20260101.RedriveDeadLetters",
+    );
+    h.expect_error(zero_max, 400, "InvalidParameterValueException")
+        .await;
+
+    // Valid HTTP dispatch succeeds.
+    let resp = h.send(list_req).await;
+    assert_eq!(resp.status, 200);
+    let body: serde_json::Value = serde_json::from_slice(&resp.body).unwrap();
+    assert_eq!(body["dead_letters"], json!([]));
+}
+
+#[tokio::test]
+async fn failure_routing_ssot_handles_on_failure_fallback_truncation_and_dlq_loss() {
+    use function::{
+        record::{
+            AsyncInvocationEnvelope, DeadLetterFailure, FailureSource,
+            MAX_FAILURE_ERROR_MESSAGE_BYTES,
+        },
+        service::FailureRouteOutcome,
+    };
+
+    let h = Harness::new();
+    let base_env = AsyncInvocationEnvelope {
+        request_id: "req-dlq-1".into(),
+        namespace: NS.into(),
+        function_name: "fn".into(),
+        qualifier: None,
+        function_instance_id: Some("inst-fn".into()),
+        payload: r#"{"k":"v"}"#.into(),
+        enqueued_at_ms: 1_000,
+        attempt: 2,
+        first_attempt_ms: Some(1_100),
+        failure: None,
+    };
+
+    // 1. When OnFailure already succeeded, default DLQ is NOT written.
+    let delivered = h
+        .service
+        .route_failed_event(
+            &base_env,
+            DeadLetterFailure {
+                attempts: 3,
+                last_error_type: "Error".into(),
+                last_error_message: "boom".into(),
+                first_attempt_ms: 1_100,
+                last_attempt_ms: 1_500,
+                source: FailureSource::Async,
+            },
+            Some(|| async { true }),
+        )
+        .await;
+    assert_eq!(delivered, FailureRouteOutcome::DeliveredToOnFailure);
+    assert!(h.async_queue.dead_letters.lock().is_empty());
+
+    // 2. When OnFailure fails (e.g. deleted queue), default DLQ receives the envelope with a
+    //    UTF-8-safe 4 KiB truncated error message.
+    let oversized_utf8 = "한".repeat(2000); // 6000 bytes
+    let routed = h
+        .service
+        .route_failed_event(
+            &base_env,
+            DeadLetterFailure {
+                attempts: 3,
+                last_error_type: "Unhandled".into(),
+                last_error_message: oversized_utf8,
+                first_attempt_ms: 1_100,
+                last_attempt_ms: 1_500,
+                source: FailureSource::Esm {
+                    mapping_id: "esm-1".into(),
+                },
+            },
+            Some(|| async { false }),
+        )
+        .await;
+    assert_eq!(routed, FailureRouteOutcome::DeliveredToDefaultDlq);
+    let dlq = h.async_queue.dead_letters.lock().clone();
+    assert_eq!(dlq.len(), 1);
+    let failure = dlq[0].1.failure.as_ref().expect("failure metadata");
+    assert_eq!(failure.attempts, 3);
+    assert_eq!(failure.last_error_type, "Unhandled");
+    assert!(failure.last_error_message.len() <= MAX_FAILURE_ERROR_MESSAGE_BYTES);
+    assert_eq!(
+        failure.source,
+        FailureSource::Esm {
+            mapping_id: "esm-1".into()
+        }
+    );
+
+    // 3. When the DLQ write itself fails, function_events_lost_total increments.
+    h.async_queue
+        .fail_dlq_write
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let lost = h
+        .service
+        .route_failed_event(
+            &base_env,
+            DeadLetterFailure {
+                attempts: 3,
+                last_error_type: "Error".into(),
+                last_error_message: "boom".into(),
+                first_attempt_ms: 1_100,
+                last_attempt_ms: 1_500,
+                source: FailureSource::Async,
+            },
+            None::<fn() -> std::future::Ready<bool>>,
+        )
+        .await;
+    assert_eq!(lost, FailureRouteOutcome::Dropped);
+    assert_eq!(h.service.metrics().events_lost(), 1);
+    assert!(
+        h.service
+            .metrics()
+            .render_prometheus()
+            .contains("function_events_lost_total 1")
+    );
+}
+
+#[tokio::test]
+async fn saturated_invocation_writer_never_blocks_and_increments_dropped_counter() {
+    use function::{
+        FunctionService, invocations::BoundedInvocationWriter, metrics::FunctionMetrics,
+    };
+    use std::sync::Arc;
+
+    let metadata = MemMetadata::default();
+    let bundles = MemBundles::default();
+    let runtime = FakeRuntime::default();
+    let async_queue = Arc::new(FakeAsyncQueue::default());
+    let metrics = Arc::new(FunctionMetrics::new());
+    // Capacity 4 with a detached (undrained) writer so it saturates deterministically.
+    let writer = BoundedInvocationWriter::detached_for_test(4, 3600, Arc::clone(&metrics));
+    let service = Arc::new(
+        FunctionService::new(
+            REGION,
+            RuntimePolicyConfig::default(),
+            metadata.clone(),
+            bundles.clone(),
+            runtime.clone(),
+            async_queue.clone(),
+        )
+        .unwrap()
+        .with_invocation_writer(writer),
+    );
+    let h = Harness {
+        metadata,
+        bundles,
+        runtime,
+        async_queue,
+        service,
+    };
+    h.create("fn").await;
+
+    const CALLS: u64 = 200;
+    let started = Instant::now();
+    for i in 0..CALLS {
+        let resp = h.send(request(Method::POST, INVOKE, json!({"i": i}))).await;
+        assert_eq!(resp.status, 200);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "saturated invocation writer stalled invocations: {elapsed:?}"
+    );
+    assert_eq!(metrics.invocation_records_dropped(), CALLS - 4);
+    assert!(metrics.render_prometheus().contains(&format!(
+        "function_invocation_records_dropped_total {}",
+        CALLS - 4
+    )));
+}
+
+#[tokio::test]
+async fn invoke_publishes_lifecycle_events_without_runtime_controlled_metadata() {
+    use contracts::events::{
+        LiveEventRing, LiveEventsPollRequest, TraceCloudEvent, TraceEventPublisher, TraceEventType,
+        payload_digest_sha256,
+    };
+    use function::FunctionService;
+    use std::sync::Arc;
+
+    struct RingPublisher(Arc<LiveEventRing>);
+    impl TraceEventPublisher for RingPublisher {
+        fn publish(&self, event: TraceCloudEvent) {
+            self.0.push(event);
+        }
+    }
+
+    let ring = Arc::new(LiveEventRing::new(16));
+    let metadata = MemMetadata::default();
+    let bundles = MemBundles::default();
+    let runtime = FakeRuntime::default();
+    let async_queue = Arc::new(FakeAsyncQueue::default());
+    let service = Arc::new(
+        FunctionService::new(
+            REGION,
+            RuntimePolicyConfig::default(),
+            metadata.clone(),
+            bundles.clone(),
+            runtime.clone(),
+            async_queue.clone(),
+        )
+        .unwrap()
+        .with_event_publisher(Arc::new(RingPublisher(Arc::clone(&ring)))),
+    );
+    let h = Harness {
+        metadata,
+        bundles,
+        runtime,
+        async_queue,
+        service,
+    };
+    h.create("fn").await;
+
+    let body = json!({"secret": "super-sensitive-payload"});
+    let resp = h.send(request(Method::POST, INVOKE, body.clone())).await;
+    assert_eq!(resp.status, 200);
+
+    let runtime_response = r#"{"errorType":"SensitivePrefix_abc123","errorMessage":"failure"}"#;
+    *h.runtime.next.lock() = Some(Ok(InvocationOutcome {
+        function_error: Some(FunctionErrorKind::Unhandled),
+        ..outcome(runtime_response, None)
+    }));
+    let failed = h.send(request(Method::POST, INVOKE, body.clone())).await;
+    assert_eq!(failed.body.as_ref(), runtime_response.as_bytes());
+
+    let poll = ring.poll(&LiveEventsPollRequest {
+        account: NS.to_owned(),
+        namespace: NS.to_owned(),
+        types_glob: Some("gamja.function.invocation.*".to_owned()),
+        function_name: Some("fn".to_owned()),
+        after: None,
+        limit: 10,
+        tail_only: false,
+    });
+    assert_eq!(poll.events.len(), 4);
+    assert_eq!(
+        poll.events[0].event.event_type,
+        TraceEventType::FunctionInvocationStarted
+    );
+    assert_eq!(
+        poll.events[1].event.event_type,
+        TraceEventType::FunctionInvocationSucceeded
+    );
+    assert_eq!(
+        poll.events[3].event.event_type,
+        TraceEventType::FunctionInvocationFailed
+    );
+    assert_eq!(
+        poll.events[3].event.data.error_type.as_deref(),
+        Some("Unhandled")
+    );
+    let expected_digest = payload_digest_sha256(body.to_string().as_bytes());
+    for entry in &poll.events {
+        entry.event.validate().expect("valid cloudevent");
+        assert_eq!(
+            entry.event.data.payload_digest.as_deref(),
+            Some(expected_digest.as_str())
+        );
+        let serialized = serde_json::to_string(&entry.event).unwrap();
+        assert!(!serialized.contains("super-sensitive-payload"));
+        assert!(!serialized.contains("SensitivePrefix_abc123"));
+    }
+}

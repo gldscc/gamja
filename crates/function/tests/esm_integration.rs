@@ -47,6 +47,12 @@ use std::{
 };
 use tokio::sync::Notify;
 
+#[path = "support/esm_tables.rs"]
+mod esm_tables;
+
+#[path = "esm_integration/schedule.rs"]
+mod schedule;
+
 const REGION: &str = "us-east-1";
 const NS: &str = "acme";
 const ROLE: &str = "arn:aws:iam::acme:role/lambda-exec";
@@ -75,11 +81,49 @@ impl CodeBundleStore for NoopBundles {
     }
 }
 
-struct NoopAsyncQueue;
+#[derive(Default)]
+struct TestAsyncQueue(Option<tokio::sync::mpsc::UnboundedSender<AsyncInvocationEnvelope>>);
 
 #[async_trait]
-impl AsyncInvocationQueue for NoopAsyncQueue {
-    async fn enqueue(&self, _envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
+impl function::dlq::DeadLetterQueue for TestAsyncQueue {
+    async fn enqueue_dead_letter(&self, _: &str, _: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        Ok(())
+    }
+
+    async fn list_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<&str>,
+        _: usize,
+    ) -> FunctionResult<function::dlq::ListDeadLettersResponse> {
+        Ok(function::dlq::ListDeadLettersResponse {
+            dead_letters: Vec::new(),
+            next_page: None,
+        })
+    }
+
+    async fn redrive_dead_letters(
+        &self,
+        _: &str,
+        _: Option<&str>,
+        _: Option<usize>,
+        _page: Option<&str>,
+    ) -> FunctionResult<function::dlq::RedriveDeadLettersResponse> {
+        Ok(function::dlq::RedriveDeadLettersResponse {
+            task_handle: None,
+            redriven_count: Some(0),
+            next_page: None,
+        })
+    }
+}
+
+#[async_trait]
+impl AsyncInvocationQueue for TestAsyncQueue {
+    async fn enqueue(&self, envelope: AsyncInvocationEnvelope) -> FunctionResult<()> {
+        if let Some(deliveries) = &self.0 {
+            deliveries.send(envelope).unwrap();
+        }
         Ok(())
     }
 
@@ -314,6 +358,7 @@ async fn seed_function(store: &PlatformFunctionMetadataStore, name: &str) {
             last_modified_ms: model::time::now_ms(),
             last_version: 0,
             published_revision_id: None,
+            instance_id: format!("inst-{name}"),
         })
         .await
         .unwrap();
@@ -342,7 +387,7 @@ fn setup() -> (
             store.clone(),
             NoopBundles,
             runtime,
-            Arc::new(NoopAsyncQueue),
+            Arc::new(TestAsyncQueue::default()),
         )
         .unwrap(),
     );

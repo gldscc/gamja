@@ -167,21 +167,33 @@ pub struct BatchWriteReq {
     pub tables: Vec<BatchWriteTableOps>,
 }
 
+impl BatchWriteOp {
+    pub fn validate_with_limit(&self, limit: usize) -> Result<()> {
+        match self {
+            Self::Put(item) => validate_item_with_limit(item, limit),
+            Self::Delete(key) => key.validate(),
+        }
+    }
+}
+
 impl BatchWriteReq {
     pub fn validate(&self) -> Result<()> {
         self.validate_with_limit(MAX_ITEM_BYTES)
     }
 
     pub fn validate_with_limit(&self, max_item_bytes: usize) -> Result<()> {
+        self.validate_structure()?;
+        for op in self.tables.iter().flat_map(|entry| &entry.ops) {
+            op.validate_with_limit(max_item_bytes)?;
+        }
+        Ok(())
+    }
+
+    /// Check table IDs and request bounds before schema-specific operation validation.
+    pub fn validate_structure(&self) -> Result<()> {
         let mut total = 0usize;
         for entry in &self.tables {
             entry.table_id.validate()?;
-            for op in &entry.ops {
-                match op {
-                    BatchWriteOp::Put(item) => validate_item_with_limit(item, max_item_bytes)?,
-                    BatchWriteOp::Delete(key) => key.validate()?,
-                }
-            }
             total = total
                 .checked_add(entry.ops.len())
                 .filter(|&n| n <= MAX_BATCH_WRITE_ITEMS)
@@ -536,20 +548,8 @@ impl PollCdcReq {
 pub struct PollCdcResp {
     pub records: Vec<TableStreamRecord>,
     pub high_watermark: u64,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AckCdcReq {
-    pub table_id: TableId,
-    pub partition_id: PartitionId,
-    pub up_to_sequence: u64,
-}
-
-impl AckCdcReq {
-    pub fn validate(&self) -> Result<()> {
-        self.table_id.validate()?;
-        self.partition_id.validate()
-    }
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stream_generations: Vec<crate::table::schema::StreamGeneration>,
 }
 
 /// Optional branch & point-in-time selector wrapping a table RPC request.

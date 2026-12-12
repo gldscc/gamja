@@ -13,12 +13,15 @@ use crate::{
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, bounded_memory_reserve, capture_error,
-    drain_async_gateway, open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
 };
 use model::Result;
 use std::{
     net::SocketAddr,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -26,7 +29,7 @@ use tokio::{
     sync::{oneshot, watch},
     task::JoinHandle,
 };
-use transport::{BootstrapHandle, MetricsServerHandle};
+use transport::{AsyncLiveEventPublisher, BootstrapHandle, MetricsServerHandle};
 
 /// Running stateless `gamja-gw-s3` server handle.
 pub struct S3GatewayNode {
@@ -43,8 +46,75 @@ pub struct S3GatewayNode {
     #[cfg(test)]
     quarantine: Arc<contracts::QuarantineSet>,
     outbox: Arc<S3OutboxEmitter>,
+    live_events_publisher: Option<Arc<AsyncLiveEventPublisher>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
+}
+
+struct AutoRagBucketAutoIndexAdapter {
+    client: transport::AutoRagClient,
+}
+
+impl s3::BucketAutoIndexPort for AutoRagBucketAutoIndexAdapter {
+    fn put_bucket_auto_index(
+        &self,
+        req: &contracts::auto_rag::PutBucketAutoIndexReq,
+    ) -> Result<contracts::auto_rag::BucketAutoIndexStatus> {
+        match self
+            .client
+            .call(&contracts::auto_rag::rpc::AutoRagRpcReq::PutBucketAutoIndex(req.clone()))?
+        {
+            contracts::auto_rag::rpc::AutoRagRpcResp::BucketAutoIndexStatus(status) => Ok(*status),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for PutBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn get_bucket_auto_index(
+        &self,
+        bucket: &str,
+    ) -> Result<contracts::auto_rag::BucketAutoIndexStatus> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::GetBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::BucketAutoIndexStatus(status) => Ok(*status),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for GetBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn reconcile_bucket_auto_index(
+        &self,
+        bucket: &str,
+    ) -> Result<contracts::auto_rag::ReconcileBucketAutoIndexResp> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::ReconcileBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::ReconcileBucketAutoIndex(resp) => Ok(resp),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for ReconcileBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn delete_bucket_auto_index(&self, bucket: &str) -> Result<()> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::DeleteBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::Unit => Ok(()),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for DeleteBucketAutoIndex".into(),
+            )),
+        }
+    }
 }
 
 struct S3ObjectPipeline {
@@ -189,12 +259,13 @@ impl S3GatewayNode {
         let mut auth_cfg = config.access.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
         let mut s3_cfg = build_s3_config(
             &config,
             &pipeline,
@@ -206,14 +277,24 @@ impl S3GatewayNode {
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);
-        if let Some(ref endpoint) = config.function_endpoint {
+        s3_cfg.security.auto_index = Some(Arc::new(AutoRagBucketAutoIndexAdapter {
+            client: pool.autorag_client()?,
+        }));
+        let live_events_publisher = if let Some(ref endpoint) = config.function_endpoint {
+            let live_events_publisher = pool
+                .live_events_client()?
+                .into_async_publisher(tokio::runtime::Handle::current());
             let dispatcher = crate::function_trigger::HttpFunctionEventDispatcher::new(
                 endpoint,
                 authority.clone(),
                 cluster_tls.clone(),
+                live_events_publisher.clone(),
             )?;
             s3_cfg.security.function_dispatcher = Some(Arc::new(dispatcher));
-        }
+            Some(live_events_publisher)
+        } else {
+            None
+        };
 
         let gateway = s3::Gateway::new(pipeline.objects, s3_cfg)?;
         let listener = TcpListener::bind(config.base.bind).await?;
@@ -235,9 +316,8 @@ impl S3GatewayNode {
         let task =
             spawn_s3_listener_task(gateway.clone(), listener, cluster_tls, stopping, exited_tx);
 
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.base.metrics_bind, ready.clone(), pool)?;
+        let (ready, metrics, metrics_addr) = probes.into_handles(None);
+        ready.store(true, Ordering::Release);
 
         Ok(Self {
             s3_addr,
@@ -253,6 +333,7 @@ impl S3GatewayNode {
             #[cfg(test)]
             quarantine: pipeline.quarantine,
             outbox: pipeline.outbox,
+            live_events_publisher,
             metrics,
             bootstrap: Some(bootstrap_handle),
         })
@@ -264,6 +345,11 @@ impl S3GatewayNode {
 
     pub fn metrics_addr(&self) -> Option<SocketAddr> {
         self.metrics_addr
+    }
+
+    #[cfg(test)]
+    pub(crate) fn authority(&self) -> &Arc<auth::Authority> {
+        &self.authority
     }
 
     #[cfg(test)]
@@ -312,6 +398,7 @@ impl S3GatewayNode {
         let gw = self.gateway.take();
         let auth = self.authority;
         let outbox = self.outbox;
+        let live_events_publisher = self.live_events_publisher;
         drain_async_gateway(
             GatewayDrainSpec {
                 drain_timeout: self.drain_timeout,
@@ -330,6 +417,9 @@ impl S3GatewayNode {
                     drop(gw);
                 }
                 capture_error(&mut err, auth.quiesce(remaining_drain(deadline)).await);
+                if let Some(publisher) = live_events_publisher {
+                    publisher.shutdown();
+                }
                 outbox.shutdown(remaining_drain(deadline)).await;
                 err.map_or(Ok(()), Err)
             },

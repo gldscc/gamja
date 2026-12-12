@@ -6,7 +6,9 @@ mod object;
 mod platform_ids;
 mod table;
 mod table_batch;
+mod table_data_ports;
 mod table_ops;
+mod table_split;
 
 #[cfg(test)]
 mod pinning_tests;
@@ -19,5 +21,7 @@ mod tests;
 
 pub use block::{MicroStoreBlockRouter, MicroStoreBlockRouterConfig, MicroStoreBlockStripeAdmin};
 pub use object::{MicroStoreObjectRouter, MicroStoreObjectScope};
+#[cfg(test)]
+pub(crate) use pinning_tests::{CatalogAuthority, TestFixture};
 pub use platform_ids::table_id_conflicts_total;
 pub use table::MicroStoreTableRouter;

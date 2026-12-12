@@ -349,6 +349,7 @@ mod tests {
                 registry: None,
                 webdav: None,
                 nfs: None,
+                rdb: None,
             },
         })
         .unwrap();

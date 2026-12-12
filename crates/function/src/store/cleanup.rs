@@ -6,7 +6,6 @@ use contracts::table::{
 
 use super::{
     metadata::{FunctionKey, PlatformFunctionMetadataStore},
-    rows::decode,
     service_error,
 };
 use crate::{
@@ -16,13 +15,15 @@ use crate::{
 };
 
 // Function child partitions always contain a namespace/name separator.
-const CLEANUP_PARTITION: &str = "cleanup";
+pub(super) const CLEANUP_PARTITION: &str = "cleanup";
 
 impl FunctionKey {
     pub(super) fn cleanup_intent(
         &self,
         deleted_blob_keys: Vec<String>,
         versions: Vec<u64>,
+        deleted_instance_id: Option<String>,
+        deleted_invocation_partition: Option<String>,
     ) -> FunctionResult<CleanupIntent> {
         Ok(CleanupIntent {
             id: crate::new_uuid_v4()?,
@@ -30,6 +31,8 @@ impl FunctionKey {
             function_name: self.name.clone(),
             deleted_blob_keys,
             versions,
+            deleted_instance_id,
+            deleted_invocation_partition,
         })
     }
 }
@@ -102,9 +105,29 @@ impl PlatformFunctionMetadataStore {
                 }
                 for item in table.items {
                     let code = if table.table_id == store.functions.id {
-                        decode::<FunctionRecord>(item)?.record.code
+                        let Some(row) = store
+                            .functions
+                            .decode_item::<FunctionRecord>(&store.client, item)?
+                        else {
+                            continue;
+                        };
+                        let record = row.record;
+                        if intent
+                            .deleted_instance_id
+                            .as_deref()
+                            .is_some_and(|id| id == record.instance_id)
+                        {
+                            return Ok(false);
+                        }
+                        record.code
                     } else if table.table_id == store.versions.id {
-                        decode::<FunctionVersionRecord>(item)?.record.code
+                        let Some(row) = store
+                            .versions
+                            .decode_item::<FunctionVersionRecord>(&store.client, item)?
+                        else {
+                            continue;
+                        };
+                        row.record.code
                     } else {
                         return Err(service_error("unexpected cleanup reference table"));
                     };

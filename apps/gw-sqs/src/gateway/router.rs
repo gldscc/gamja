@@ -3,6 +3,7 @@
 
 use super::{
     authz::{authz_context, bind_caller_namespace, classify_op},
+    plane::{classify_sqs_plane, freshness_for_sqs_op, plane_rejection_response},
     response::{encode_response, response_budget_exhausted},
 };
 use crate::{
@@ -15,11 +16,14 @@ use crate::{
 use bytes::Bytes;
 use contracts::{
     controller::PeerRole,
-    sqs::{SqsError, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse},
+    sqs::{SqsError, SqsErrorCode, SqsPort, SqsResult, SqsRpcRequest, SqsRpcResponse},
 };
-use gateway_kit::http::{
-    BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body, parse_content_length,
-    request_id, serve_api_http, with_request_id_span,
+use gateway_kit::{
+    http::{
+        BodyByteBudget, ClusterTlsSlot, HttpServerConfig, collect_budgeted_body,
+        parse_content_length, request_id, serve_api_http, with_request_id_span,
+    },
+    plane::PlaneIsolation,
 };
 use http::{Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -27,15 +31,11 @@ use hyper::body::Incoming;
 use model::Result;
 use parking_lot::Mutex;
 use std::{net::SocketAddr, sync::Arc, time::Duration};
-use tokio::{
-    net::TcpListener,
-    sync::{Semaphore, watch},
-};
+use tokio::{net::TcpListener, sync::watch};
 
-/// Bounded pre-auth request admission, buffered-body memory, and timeout limits for [`SqsGatewayApp`].
+/// Bounded buffered-body memory and timeout limits for [`SqsGatewayApp`].
 #[derive(Clone, Copy, Debug)]
 pub struct SqsGatewayLimits {
-    pub max_active_requests: usize,
     pub max_body_bytes: usize,
     pub max_inflight_body_bytes: usize,
     pub max_inflight_response_bytes: usize,
@@ -47,7 +47,7 @@ pub struct SqsGatewayLimits {
 pub struct SqsGatewayApp {
     backend: Arc<dyn SqsPort>,
     verifier: Arc<SigV4Verifier>,
-    active_limit: Arc<Semaphore>,
+    plane: Arc<PlaneIsolation>,
     body_budget: Arc<BodyByteBudget>,
     response_budget: Arc<BodyByteBudget>,
     max_body_bytes: usize,
@@ -59,13 +59,14 @@ impl SqsGatewayApp {
     pub fn new(
         backend: Arc<dyn SqsPort>,
         verifier: Arc<SigV4Verifier>,
+        plane: Arc<PlaneIsolation>,
         limits: SqsGatewayLimits,
     ) -> Arc<Self> {
         let inflight_limit = limits.max_inflight_body_bytes.max(limits.max_body_bytes);
         Arc::new(Self {
             backend,
             verifier,
-            active_limit: Arc::new(Semaphore::new(limits.max_active_requests.max(1))),
+            plane,
             body_budget: Arc::new(BodyByteBudget::new(inflight_limit)),
             response_budget: Arc::new(BodyByteBudget::new(limits.max_inflight_response_bytes)),
             max_body_bytes: limits.max_body_bytes,
@@ -74,10 +75,9 @@ impl SqsGatewayApp {
         })
     }
 
-    /// Number of currently available active-request permits.
     #[cfg(test)]
-    pub(crate) fn available_active_permits(&self) -> usize {
-        self.active_limit.available_permits()
+    pub fn plane(&self) -> &Arc<PlaneIsolation> {
+        &self.plane
     }
 
     /// Current aggregate buffered request body bytes reserved across in-flight requests.
@@ -93,6 +93,15 @@ impl SqsGatewayApp {
     }
 
     pub async fn handle_http(self: Arc<Self>, req: Request<Incoming>) -> Response<Full<Bytes>> {
+        self.handle_http_body(req).await
+    }
+
+    pub async fn handle_http_body<B>(self: Arc<Self>, req: Request<B>) -> Response<Full<Bytes>>
+    where
+        B: hyper::body::Body + Unpin + Send,
+        B::Data: bytes::Buf + Send,
+        B::Error: Send,
+    {
         let (parts, body) = req.into_parts();
         let Ok(req_id_val) = request_id(&parts) else {
             return gateway_kit::http::request_id_unavailable_response();
@@ -102,12 +111,9 @@ impl SqsGatewayApp {
             let peer_ip = parts.extensions.get::<SocketAddr>().map(SocketAddr::ip);
             let fmt = negotiate_wire_format(&parts.headers);
 
-            let Ok(_permit) = self.active_limit.try_acquire() else {
-                return to_http_error(
-                    &SqsError::over_limit("Gateway active request limit reached"),
-                    fmt,
-                    &req_id,
-                );
+            let preauth = match self.plane.try_acquire_preauth() {
+                Ok(permit) => permit,
+                Err(rej) => return plane_rejection_response(rej, fmt, &req_id),
             };
 
             let declared_len = parse_content_length(&parts.headers);
@@ -157,6 +163,8 @@ impl SqsGatewayApp {
             };
 
             let (action, is_write) = classify_op(&op_name);
+            let plane_class = classify_sqs_plane(&op_name);
+            let freshness = freshness_for_sqs_op(&op_name);
             let sig_req = SigV4Request {
                 method,
                 path,
@@ -164,7 +172,11 @@ impl SqsGatewayApp {
                 headers: &parts.headers,
                 body: &body_bytes,
             };
-            let caller = match self.verifier.authenticate(sig_req, is_write).await {
+            let caller = match self
+                .verifier
+                .authenticate_with_freshness(sig_req, is_write, freshness)
+                .await
+            {
                 Ok(caller) => caller,
                 Err(e) => return to_http_error(&e, fmt, &req_id),
             };
@@ -190,13 +202,20 @@ impl SqsGatewayApp {
             {
                 Ok(mut ctx) => {
                     ctx.request_id = Some(req_id_val);
-                    self.verifier.authorize(&caller, action, ctx).await
+                    self.verifier
+                        .authorize_with_freshness(&caller, action, ctx, freshness)
+                        .await
                 }
                 Err(e) => Err(e),
             };
             if let Err(e) = authorized {
                 return to_http_error(&e, fmt, &req_id);
             }
+
+            let _plane_permit = match preauth.handoff(plane_class) {
+                Ok(permit) => permit,
+                Err(rej) => return plane_rejection_response(rej, fmt, &req_id),
+            };
 
             // Release raw request body buffer and its aggregate byte-budget lease before executing
             // potentially long-polling SQS operations (e.g. ReceiveMessage WaitTimeSeconds).
@@ -356,6 +375,15 @@ async fn execute_sqs(backend: &dyn SqsPort, req: SqsRpcRequest) -> SqsResult<Sqs
         SqsRpcRequest::ListMessageMoveTasks(r) => {
             SqsRpcResponse::ListMessageMoveTasks(backend.list_message_move_tasks(&r).await?)
         }
+        SqsRpcRequest::PeekMessages(_)
+        | SqsRpcRequest::ClaimMessageByCursor(_)
+        | SqsRpcRequest::SendMessageById(_)
+        | SqsRpcRequest::SendRedrivenMessage(_) => {
+            return Err(SqsError::new(
+                SqsErrorCode::UnsupportedOperation,
+                "Internal SQS operations are not exposed by the AWS HTTP gateway",
+            ));
+        }
         SqsRpcRequest::GetQueueAuthzInfo { queue_url } => {
             SqsRpcResponse::GetQueueAuthzInfo(backend.get_queue_authz_info(&queue_url).await?)
         }
@@ -384,4 +412,47 @@ pub async fn serve_http(
         },
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tests::StubSqsBackend;
+    use contracts::sqs::{
+        ClaimMessageByCursorReq, ClaimMessageByCursorResp, PeekMessagesReq, PeekMessagesResp,
+    };
+
+    #[tokio::test]
+    async fn internal_sqs_requests_are_unsupported() {
+        let backend = StubSqsBackend::default();
+        for request in [
+            SqsRpcRequest::PeekMessages(PeekMessagesReq::default()),
+            SqsRpcRequest::ClaimMessageByCursor(ClaimMessageByCursorReq::default()),
+        ] {
+            let error = execute_sqs(&backend, request).await.unwrap_err();
+            assert_eq!(error.code, SqsErrorCode::UnsupportedOperation);
+        }
+    }
+
+    #[test]
+    fn internal_sqs_responses_are_not_encoded() {
+        let budget = BodyByteBudget::new(4096);
+        for response in [
+            SqsRpcResponse::PeekMessages(PeekMessagesResp::default()),
+            SqsRpcResponse::ClaimMessageByCursor(ClaimMessageByCursorResp::default()),
+        ] {
+            for format in [SqsWireFormat::Json10, SqsWireFormat::QueryXml] {
+                let error = encode_response(
+                    response.clone(),
+                    format,
+                    "Internal",
+                    "request-id",
+                    &budget,
+                    None,
+                )
+                .unwrap_err();
+                assert_eq!(error.code, SqsErrorCode::InternalError);
+            }
+        }
+    }
 }

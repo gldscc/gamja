@@ -2,7 +2,7 @@
 
 use super::{
     CellShard, EXPIRED_DELETE_BATCH_SIZE, MsgIndex, MsgState, NUM_CELLS, QueueRuntime,
-    codec::PayloadStorage,
+    codec::{MoveClaim, PayloadStorage},
     enqueue_ready_in_shard,
     store::{CellDurableStore, msg_key, queue_hash},
     wheel::{TimerKind, TimingWheel},
@@ -81,6 +81,7 @@ impl QueueRuntime {
         let mut ready_cnt = 0usize;
         let mut inflight_cnt = 0usize;
         let mut delayed_cnt = 0usize;
+        let mut move_claim_cnt = 0usize;
 
         durable.visit_queue_messages(&qhash, |mut msg| {
             max_seq = max_seq.max(msg.seq);
@@ -91,13 +92,15 @@ impl QueueRuntime {
             }
             let cell_idx = (msg.cell as usize) % NUM_CELLS;
             if msg.sent_ts_ms.saturating_add(retention_ms) <= now {
+                let was_ready = msg.visible_at_ms <= now;
+                let was_delayed = msg.is_delayed(now);
                 expired.push(ExpiredRecord {
                     cell_idx,
                     seq: msg.seq,
                     key: msg_key(&qhash, msg.cell, msg.seq),
                     payload: msg.payload,
-                    was_ready: msg.visible_at_ms <= now,
-                    was_delayed: msg.visible_at_ms > now && msg.receive_count == 0,
+                    was_ready,
+                    was_delayed,
                 });
                 if expired.len() >= EXPIRED_DELETE_BATCH_SIZE {
                     flush_cold_open_expired(
@@ -112,13 +115,14 @@ impl QueueRuntime {
             }
 
             let mut shard = cells[cell_idx].lock();
-            if msg.visible_at_ms > now && msg.receive_count > 0 {
+            if msg.is_active_inflight(now) {
+                let recovered_gen = msg.receipt_gen.max(1);
                 let tid = wheel.lock().schedule(
                     msg.visible_at_ms,
                     queue.pk.clone(),
                     msg.cell,
                     msg.seq,
-                    1,
+                    recovered_gen,
                     TimerKind::VisibilityExpire,
                 );
                 if queue.fifo
@@ -130,22 +134,27 @@ impl QueueRuntime {
                         .or_default()
                         .inflight_count += 1;
                 }
+                if msg.move_claim != MoveClaim::None {
+                    move_claim_cnt += 1;
+                }
                 shard.msgs.insert(
                     msg.seq,
                     MsgIndex {
                         group_id: msg.group_id,
                         state: MsgState::Inflight,
-                        receipt_gen: 1,
+                        receipt_gen: recovered_gen,
                         visibility_timer_id: Some(tid),
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: msg.move_claim,
                     },
                 );
                 inflight_cnt += 1;
             } else if shard.spill_cursor_seq.is_none() && shard.non_inflight_count() < cap {
-                let (state, vis_timer) = if msg.visible_at_ms <= now {
+                let (state, receipt_gen, vis_timer) = if msg.visible_at_ms <= now {
                     if msg.receive_count > 0 && msg.first_receive_ts_ms.is_some() {
                         msg.visible_at_ms = now;
                     }
+                    let recovered_gen = msg.recovered_ready_gen();
                     enqueue_ready_in_shard(
                         &mut shard,
                         queue.fifo,
@@ -153,27 +162,29 @@ impl QueueRuntime {
                         msg.group_id.as_deref(),
                     );
                     ready_cnt += 1;
-                    (MsgState::Ready, None)
+                    (MsgState::Ready, recovered_gen, None)
                 } else {
+                    let recovered_gen = msg.receipt_gen.max(1);
                     let tid = wheel.lock().schedule(
                         msg.visible_at_ms,
                         queue.pk.clone(),
                         msg.cell,
                         msg.seq,
-                        1,
+                        recovered_gen,
                         TimerKind::DelayPromote,
                     );
                     delayed_cnt += 1;
-                    (MsgState::Delayed, Some(tid))
+                    (MsgState::Delayed, recovered_gen, Some(tid))
                 };
                 shard.msgs.insert(
                     msg.seq,
                     MsgIndex {
                         group_id: msg.group_id,
                         state,
-                        receipt_gen: 1,
+                        receipt_gen,
                         visibility_timer_id: vis_timer,
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
                     },
                 );
             } else {
@@ -220,6 +231,10 @@ impl QueueRuntime {
             }
         }
 
+        if inflight_cnt > 0 || delayed_cnt > 0 {
+            wheel_wake.notify_one();
+        }
+
         Ok(Self {
             pk: queue.pk.clone(),
             qhash,
@@ -238,6 +253,8 @@ impl QueueRuntime {
             ready_count: AtomicUsize::new(ready_cnt),
             inflight_count: AtomicUsize::new(inflight_cnt),
             delayed_count: AtomicUsize::new(delayed_cnt),
+            move_claim_count: AtomicUsize::new(move_claim_cnt),
+            move_claim_epoch: AtomicU64::new(0),
             fenced: AtomicBool::new(false),
             write_fence: parking_lot::RwLock::new(false),
         })
@@ -302,6 +319,8 @@ impl QueueRuntime {
             for msg in records {
                 if msg.sent_ts_ms.saturating_add(retention_ms) <= now {
                     expired_candidates.push(msg);
+                } else if msg.is_active_inflight(now) {
+                    continue;
                 } else if msg.visible_at_ms <= now {
                     eligible.push(msg);
                 } else {
@@ -332,13 +351,15 @@ impl QueueRuntime {
                 if shard.msgs.contains_key(&msg.seq) {
                     continue;
                 }
+                let was_ready = msg.visible_at_ms <= now;
+                let was_delayed = msg.is_delayed(now);
                 expired_to_delete.push(ExpiredRecord {
                     cell_idx,
                     seq: msg.seq,
                     key: msg_key(&self.qhash, msg.cell, msg.seq),
                     payload: msg.payload,
-                    was_ready: msg.visible_at_ms <= now,
-                    was_delayed: msg.visible_at_ms > now && msg.receive_count == 0,
+                    was_ready,
+                    was_delayed,
                 });
             }
 
@@ -368,15 +389,17 @@ impl QueueRuntime {
                         );
                     }
                 }
+                let recovered_gen = msg.recovered_ready_gen();
                 enqueue_ready_in_shard(&mut shard, queue.fifo, msg.seq, msg.group_id.as_deref());
                 shard.msgs.insert(
                     msg.seq,
                     MsgIndex {
                         group_id: msg.group_id,
                         state: MsgState::Ready,
-                        receipt_gen: 1,
+                        receipt_gen: recovered_gen,
                         visibility_timer_id: None,
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
                     },
                 );
                 loaded_ready += 1;
@@ -396,15 +419,17 @@ impl QueueRuntime {
                     );
                     continue;
                 }
+                let recovered_gen = msg.receipt_gen.max(1);
                 delay_timers_to_schedule.push((msg.seq, msg.visible_at_ms));
                 shard.msgs.insert(
                     msg.seq,
                     MsgIndex {
                         group_id: msg.group_id,
                         state: MsgState::Delayed,
-                        receipt_gen: 1,
+                        receipt_gen: recovered_gen,
                         visibility_timer_id: None,
                         visible_at_ms: msg.visible_at_ms,
+                        move_claim: MoveClaim::None,
                     },
                 );
             }
@@ -533,4 +558,35 @@ impl QueueRuntime {
             }
         }
     }
+}
+
+pub(super) fn format_message_id(
+    qhash: &[u8; 8],
+    cell: u16,
+    seq: u64,
+    ts_ms: u64,
+    group_id: Option<&str>,
+    md5_body: &str,
+) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut h = Sha256::new();
+    h.update(qhash);
+    h.update(cell.to_be_bytes());
+    h.update(seq.to_be_bytes());
+    h.update(ts_ms.to_be_bytes());
+    if let Some(g) = group_id {
+        h.update(g.as_bytes());
+    }
+    h.update(md5_body.as_bytes());
+    let d = h.finalize();
+    use model::hex::encode as hex;
+    format!(
+        "{}-{}-{}-{}-{}",
+        hex(&d[0..4]),
+        hex(&d[4..6]),
+        hex(&d[6..8]),
+        hex(&d[8..10]),
+        hex(&d[10..16])
+    )
 }

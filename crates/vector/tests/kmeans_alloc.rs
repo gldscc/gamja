@@ -1,15 +1,18 @@
-//! Deterministic output and heap-scratch regressions for training and LIRE splits.
+//! Deterministic output and allocation regressions for training and LIRE.
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     cell::Cell,
+    collections::BTreeMap,
     mem::size_of,
 };
 
 use vector::{
-    DistanceMetric, DistanceMetricExt, KmeansConfig, QuantizerKind, RawEncoding, Result,
+    DistanceMetric, DistanceMetricExt, Error, KmeansConfig, QuantizerKind, RawEncoding, Result,
     spfresh::{
-        CentroidDirectory, InMemoryPostingStorage, SpfreshConfig, VectorUpsert, apply_mutations,
+        CentroidDirectory, DirEntry, InMemoryPostingStorage, PostingList, PostingListAppendScratch,
+        PostingListId, PostingStorage, SpfreshConfig, VectorDelete, VectorUpsert, apply_mutations,
+        lire::{LirePhase, apply_mutations_checked},
     },
     train_kmeans,
 };
@@ -475,5 +478,141 @@ fn bounded_lire_split_allocations() -> Result<()> {
         );
         println!("{metric:?} split: {stats:?}");
     }
+    Ok(())
+}
+
+struct OwnedPostingStorage(BTreeMap<PostingListId, PostingList>);
+
+impl PostingStorage for OwnedPostingStorage {
+    fn load_list(&mut self, list_id: PostingListId) -> Result<PostingList> {
+        self.0.remove(&list_id).ok_or(Error::NotFound)
+    }
+}
+
+fn lire_finish_fixture(dim: usize, rows: u32) -> Result<(CentroidDirectory, OwnedPostingStorage)> {
+    let cfg = SpfreshConfig::new(dim, DistanceMetric::L2, QuantizerKind::RaBitQ4);
+    let mut dir = CentroidDirectory::new(cfg)?;
+    dir.global_version = 17;
+    dir.next_list_id = 10;
+
+    let mut lists = BTreeMap::new();
+    let mut scratch = PostingListAppendScratch::default();
+    for list_id in [9, 5, 2] {
+        let mut centroid = vec![0.; dim];
+        centroid[0] = list_id as f32;
+        let mut list = PostingList::new(&dir.config, list_id, u64::from(list_id), centroid);
+        let mut row = list.centroid.clone();
+        for offset in 0..rows {
+            let id = u64::from(list_id * rows + offset);
+            row[1] = offset as f32;
+            list.append_vector_with_scratch(id, id + 1, id + 2, &row, &mut scratch)?;
+        }
+        dir.entries.push(DirEntry {
+            list_id,
+            version: list.version,
+            count: rows,
+            centroid: list.centroid.clone(),
+        });
+        lists.insert(list_id, list);
+    }
+    Ok((dir, OwnedPostingStorage(lists)))
+}
+
+#[test]
+fn lire_finish_moves_dirty_lists_without_allocating_duplicate_buffers() -> Result<()> {
+    let (dir, mut storage) = lire_finish_fixture(768, 128)?;
+    let delete_from = |list_id| VectorDelete {
+        id: *storage.0[&list_id].record_ids.last().unwrap(),
+        list_id,
+    };
+    let deletes = [
+        delete_from(9),
+        VectorDelete { id: 0, list_id: 5 },
+        delete_from(2),
+    ];
+
+    let mut expected_dir = dir.clone();
+    expected_dir.entries.sort_by_key(|entry| entry.list_id);
+    expected_dir.global_version += 1;
+    let mut expected = Vec::new();
+    for delete in [deletes[2], deletes[0]] {
+        let before = &storage.0[&delete.list_id];
+        let mut after = before.clone();
+        assert!(after.remove_record_discard(delete.id));
+        let entry = expected_dir
+            .entries
+            .iter_mut()
+            .find(|e| e.list_id == delete.list_id)
+            .unwrap();
+        entry.count -= 1;
+        entry.version += 1;
+        expected.push((before.raw_vecs.as_ptr(), after));
+    }
+
+    // The final Split -> Prepare checkpoint starts outcome assembly after all
+    // posting mutations. Measure finish and its surrounding Prepare checks only.
+    let mut previous_phase = None;
+    let mut finish_start = None;
+    let (outcome, stats) = measure(|| {
+        apply_mutations_checked(&dir, &mut storage, &[], &deletes, |phase| {
+            if previous_phase == Some(LirePhase::Split) && phase == LirePhase::Prepare {
+                assert!(finish_start.is_none());
+                finish_start = ACTIVE.get().map(|stats| stats.allocated);
+            }
+            previous_phase = Some(phase);
+            Ok::<_, Error>(())
+        })
+    });
+    let outcome = outcome?;
+    assert!(
+        storage.0.is_empty(),
+        "both dirty lists and the clean list must load"
+    );
+    assert_eq!(outcome.directory.encode()?, expected_dir.encode()?);
+    assert!(outcome.deleted_list_ids.is_empty());
+    assert!(outcome.moved_records.is_empty());
+    assert_eq!(
+        (outcome.splits, outcome.merges, outcome.reassigned_vectors),
+        (0, 0, 0)
+    );
+    assert_eq!(outcome.updated_lists.len(), expected.len());
+
+    // The finish bookkeeping must fit below even one cloned raw vector column.
+    let allocated = stats.allocated - finish_start.expect("finish checkpoint");
+    let raw_bytes = expected[0].1.raw_vecs.len();
+    println!("finish allocated {allocated} B for two dirty lists ({raw_bytes} B raw per list)");
+    assert!(
+        allocated < raw_bytes,
+        "finish allocated {allocated} B, enough to duplicate a {raw_bytes} B raw column"
+    );
+    for (actual, (original_raw, expected)) in outcome.updated_lists.iter().zip(expected) {
+        assert_eq!(
+            (actual.list_id, actual.version),
+            (expected.list_id, expected.version)
+        );
+        assert_eq!(actual.raw_vecs.as_ptr(), original_raw);
+        assert_eq!(actual.encode()?, expected.encode()?);
+    }
+    Ok(())
+}
+
+#[test]
+fn lire_finish_rejects_duplicate_ids_across_dirty_and_clean_lists() -> Result<()> {
+    let (dir, mut storage) = lire_finish_fixture(8, 17)?;
+    let dirty = &storage.0[&2];
+    let duplicate = dirty.record_ids[0];
+    let removed = *dirty.record_ids.last().unwrap();
+    storage.0.get_mut(&5).unwrap().record_ids[0] = duplicate;
+
+    let deletes = [
+        VectorDelete {
+            id: removed,
+            list_id: 2,
+        },
+        VectorDelete { id: 0, list_id: 5 },
+    ];
+    let error = apply_mutations(&dir, &mut storage, &[], &deletes).unwrap_err();
+    assert!(matches!(error, Error::Corruption(message)
+        if message.as_ref() == format!("duplicate live VectorRecordId {duplicate} across SPFresh posting lists")));
     Ok(())
 }

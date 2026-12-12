@@ -15,8 +15,9 @@ use transport::{
     JSON_CONTENT_TYPE,
     http_json::{decode_domain_error, encode_json_bytes, parse_json_body},
     id_vault_rpc::{
-        AssumeRoleAsServiceRequest, IdVaultRpc, MAX_RESPONSE_BYTES, RevokeStsCredentialRequest,
-        ServiceStsCredentials,
+        AssumeRoleAsServiceRequest, IdVaultRpc, ImportAutoRagSecretRequest, ImportedAutoRagSecret,
+        MAX_RESPONSE_BYTES, ResolveServiceSecretRequest, ResolvedServiceSecret,
+        RevokeStsCredentialRequest, ServiceStsCredentials,
     },
 };
 
@@ -41,12 +42,7 @@ impl IdVaultStsClient {
                 "id-vault STS peer RPC requires cluster mTLS".into(),
             ));
         }
-        let parsed = transport::http_client::parse_http_url(endpoint_url)?;
-        if parsed.path_and_query != "/" {
-            return Err(Error::InvalidArgument(
-                "id-vault endpoint must be an HTTP origin".into(),
-            ));
-        }
+        let origin = Self::endpoint_origin(endpoint_url)?;
         let client = ClusterHttpClient::new(
             tls,
             ClusterHttpClientConfig {
@@ -56,9 +52,23 @@ impl IdVaultStsClient {
                 ..ClusterHttpClientConfig::default()
             },
         );
-        let origin = parsed.origin;
         client.check_endpoint(&rpc_uri(&origin, IdVaultRpc::AssumeRoleAsService)?)?;
         Ok(Self { client, origin })
+    }
+
+    /// Validate the shared id-vault endpoint configuration without opening a connection.
+    pub fn validate_endpoint(endpoint_url: &str) -> Result<()> {
+        Self::endpoint_origin(endpoint_url).map(|_| ())
+    }
+
+    fn endpoint_origin(endpoint_url: &str) -> Result<String> {
+        let (parsed, _) = super::parse_and_validate_cluster_endpoint(endpoint_url, Some(true))?;
+        if parsed.path_and_query != "/" {
+            return Err(Error::InvalidArgument(
+                "id-vault endpoint must be an HTTPS origin".into(),
+            ));
+        }
+        Ok(parsed.origin)
     }
 
     pub async fn assume_role_as_service(
@@ -74,6 +84,20 @@ impl IdVaultStsClient {
         };
         let _: serde_json::Value = self.call(IdVaultRpc::RevokeStsCredential, &request).await?;
         Ok(())
+    }
+
+    pub async fn resolve_service_secret(
+        &self,
+        request: &ResolveServiceSecretRequest,
+    ) -> Result<ResolvedServiceSecret> {
+        self.call(IdVaultRpc::ResolveServiceSecret, request).await
+    }
+
+    pub async fn import_auto_rag_secret(
+        &self,
+        request: &ImportAutoRagSecretRequest,
+    ) -> Result<ImportedAutoRagSecret> {
+        self.call(IdVaultRpc::ImportAutoRagSecret, request).await
     }
 
     async fn call<Req: Serialize, Resp: DeserializeOwned>(

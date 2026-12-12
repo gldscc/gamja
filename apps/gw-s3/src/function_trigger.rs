@@ -12,6 +12,7 @@ use auth::{
     authz::{ServiceInvocationClaims, sign_service_invocation_headers},
 };
 use bytes::Bytes;
+use contracts::events::TraceEventPublisher;
 use gateway_kit::http::{ClusterHttpClient, ClusterHttpClientConfig, ClusterTlsSlot};
 use http::{
     HeaderMap, HeaderName, HeaderValue, Method,
@@ -19,7 +20,7 @@ use http::{
 };
 use model::{Error, Result, encoding::uri_encode, time::now_secs};
 use parking_lot::Mutex;
-use s3::notification::FunctionEventDispatcher;
+use s3::notification::{FunctionEventDispatcher, S3DispatchTrace};
 use std::{
     sync::{
         Arc,
@@ -46,6 +47,7 @@ struct QueuedEvent {
     source_bucket_arn: String,
     source_namespace: String,
     payload_json: String,
+    trace: Option<S3DispatchTrace>,
 }
 
 /// Atomic counters tracking asynchronous S3 -> Function event dispatch health.
@@ -63,6 +65,7 @@ struct DispatchClient {
     dispatch_timeout: Duration,
     validate_timeout: Duration,
     metrics: Arc<FunctionTriggerMetrics>,
+    publisher: Arc<dyn TraceEventPublisher>,
 }
 
 /// Bounded, non-blocking HTTP dispatcher invoking `gw-function` on matching S3 object events.
@@ -84,11 +87,13 @@ impl HttpFunctionEventDispatcher {
         endpoint_url: &str,
         authority: Arc<Authority>,
         tls: Option<ClusterTlsSlot>,
+        publisher: Arc<dyn TraceEventPublisher>,
     ) -> Result<Self> {
         Self::with_limits(
             endpoint_url,
             authority,
             tls,
+            publisher,
             DEFAULT_MAX_INFLIGHT,
             DEFAULT_QUEUE_CAPACITY,
         )
@@ -98,6 +103,7 @@ impl HttpFunctionEventDispatcher {
         endpoint_url: &str,
         authority: Arc<Authority>,
         tls: Option<ClusterTlsSlot>,
+        publisher: Arc<dyn TraceEventPublisher>,
         max_inflight: usize,
         queue_capacity: usize,
     ) -> Result<Self> {
@@ -119,6 +125,7 @@ impl HttpFunctionEventDispatcher {
                 dispatch_timeout: DEFAULT_DISPATCH_TIMEOUT,
                 validate_timeout: DEFAULT_VALIDATE_TIMEOUT,
                 metrics: Arc::new(FunctionTriggerMetrics::default()),
+                publisher,
             }),
             max_inflight: max_inflight.max(1),
             queue_tx,
@@ -192,6 +199,9 @@ impl DispatchClient {
         };
         match self.client.send_signed(req).await {
             Ok(resp) if resp.status.is_success() => {
+                if let Some(trace) = event.trace {
+                    self.publisher.publish(trace.accepted());
+                }
                 self.metrics.dispatched.fetch_add(1, Ordering::Relaxed);
             }
             Ok(resp) => {
@@ -286,6 +296,7 @@ impl FunctionEventDispatcher for HttpFunctionEventDispatcher {
         source_bucket_arn: &str,
         source_namespace: &str,
         payload_json: String,
+        trace: Option<S3DispatchTrace>,
     ) -> std::result::Result<(), String> {
         self.ensure_worker_started();
         let event = QueuedEvent {
@@ -293,6 +304,7 @@ impl FunctionEventDispatcher for HttpFunctionEventDispatcher {
             source_bucket_arn: source_bucket_arn.to_owned(),
             source_namespace: source_namespace.to_owned(),
             payload_json,
+            trace,
         };
         match self.queue_tx.try_send(event) {
             Ok(()) => Ok(()),
@@ -351,185 +363,4 @@ impl FunctionEventDispatcher for HttpFunctionEventDispatcher {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use contracts::test_support::MemTable;
-
-    async fn test_authority() -> Arc<Authority> {
-        let client = contracts::table::PlatformTableClient::from_unified(Arc::new(MemTable::new()));
-        Authority::new(
-            client,
-            auth::Config::new("https://auth.example.test").unwrap(),
-        )
-        .await
-        .unwrap()
-    }
-
-    #[tokio::test]
-    async fn unreachable_endpoint_dispatch_is_non_blocking_and_records_failure() {
-        // Bind and immediately drop a loopback listener so the port refuses connections fast.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let auth = test_authority().await;
-        let dispatcher =
-            HttpFunctionEventDispatcher::new(&format!("http://{addr}"), auth, None).unwrap();
-
-        // Validation fails closed when gw-function is unreachable.
-        assert!(
-            dispatcher
-                .validate_s3_trigger(
-                    "arn:aws:lambda:us-east-1:root:function:fn1",
-                    "arn:aws:s3:::bucket1",
-                    "root",
-                )
-                .await
-                .is_err()
-        );
-
-        // Event dispatch returns immediately (non-blocking) and logs/counts failure asynchronously.
-        dispatcher
-            .dispatch_s3_event(
-                "arn:aws:lambda:us-east-1:root:function:fn1",
-                "arn:aws:s3:::bucket1",
-                "root",
-                r#"{"Records":[]}"#.to_owned(),
-            )
-            .await
-            .unwrap();
-
-        tokio::time::timeout(Duration::from_secs(3), async {
-            while dispatcher.metrics().failed.load(Ordering::Relaxed) == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("background dispatch should record failure");
-        assert_eq!(dispatcher.metrics().dispatched.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn burst_exceeding_http_concurrency_limit_is_buffered_and_fully_delivered() {
-        use std::sync::atomic::AtomicUsize;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let inflight_now = Arc::new(AtomicUsize::new(0));
-        let max_inflight_seen = Arc::new(AtomicUsize::new(0));
-        let received = Arc::new(AtomicUsize::new(0));
-
-        let srv_inflight = Arc::clone(&inflight_now);
-        let srv_max = Arc::clone(&max_inflight_seen);
-        let srv_recv = Arc::clone(&received);
-        let server = tokio::spawn(async move {
-            loop {
-                let (mut stream, _) = streaming::net::accept_resilient(&listener).await;
-                let cur = Arc::clone(&srv_inflight);
-                let max = Arc::clone(&srv_max);
-                let recv = Arc::clone(&srv_recv);
-                tokio::spawn(async move {
-                    let active = cur.fetch_add(1, Ordering::SeqCst) + 1;
-                    max.fetch_max(active, Ordering::SeqCst);
-                    let mut buf = [0u8; 4096];
-                    let _ = stream.read(&mut buf).await;
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    let _ = stream
-                        .write_all(b"HTTP/1.1 202 Accepted\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-                        .await;
-                    recv.fetch_add(1, Ordering::SeqCst);
-                    cur.fetch_sub(1, Ordering::SeqCst);
-                });
-            }
-        });
-
-        let auth = test_authority().await;
-        let max_inflight = 4;
-        let burst = 24;
-        let dispatcher = HttpFunctionEventDispatcher::with_limits(
-            &format!("http://{addr}"),
-            auth,
-            None,
-            max_inflight,
-            128,
-        )
-        .unwrap();
-
-        for idx in 0..burst {
-            dispatcher
-                .dispatch_s3_event(
-                    "arn:aws:lambda:us-east-1:root:function:fn1",
-                    "arn:aws:s3:::bucket1",
-                    "root",
-                    format!(r#"{{"Records":[{{"seq":{idx}}}]}}"#),
-                )
-                .await
-                .expect("burst event should be buffered rather than dropped");
-        }
-
-        tokio::time::timeout(Duration::from_secs(5), async {
-            while dispatcher.metrics().dispatched.load(Ordering::Relaxed) < burst as u64 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("all buffered burst events should be delivered");
-
-        server.abort();
-        assert_eq!(received.load(Ordering::SeqCst), burst);
-        assert!(
-            max_inflight_seen.load(Ordering::SeqCst) <= max_inflight,
-            "in-flight HTTP calls exceeded concurrency limit"
-        );
-        assert_eq!(
-            dispatcher
-                .metrics()
-                .dropped_saturated
-                .load(Ordering::Relaxed),
-            0
-        );
-        assert_eq!(dispatcher.metrics().failed.load(Ordering::Relaxed), 0);
-    }
-
-    #[tokio::test]
-    async fn dropping_last_dispatcher_closes_queue_and_stops_worker() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        drop(listener);
-
-        let auth = test_authority().await;
-        let dispatcher =
-            HttpFunctionEventDispatcher::new(&format!("http://{addr}"), auth, None).unwrap();
-        let clone = dispatcher.clone();
-        let weak_tx = dispatcher.queue_tx.downgrade();
-
-        dispatcher
-            .dispatch_s3_event(
-                "arn:aws:lambda:us-east-1:root:function:fn1",
-                "arn:aws:s3:::bucket1",
-                "root",
-                r#"{"Records":[]}"#.to_owned(),
-            )
-            .await
-            .unwrap();
-
-        let worker_handle = dispatcher
-            .take_worker_handle()
-            .expect("dispatch_s3_event should start the background worker");
-
-        // Dropping one handle while a clone remains must keep the queue and worker alive.
-        drop(dispatcher);
-        tokio::task::yield_now().await;
-        assert!(weak_tx.upgrade().is_some());
-        assert!(!worker_handle.is_finished());
-
-        // Dropping the last dispatcher handle closes the channel and terminates the worker cleanly.
-        drop(clone);
-        assert!(weak_tx.upgrade().is_none());
-        tokio::time::timeout(Duration::from_secs(2), worker_handle)
-            .await
-            .expect("background worker should exit once all dispatchers are dropped")
-            .expect("background worker task should exit without panicking");
-    }
-}
+mod tests;

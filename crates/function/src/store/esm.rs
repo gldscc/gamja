@@ -1,14 +1,16 @@
 //! Durable `_gamja.function.event_source_mappings` metadata and multi-replica lease store.
 #![forbid(unsafe_code)]
 
+mod schedule;
+
 use async_trait::async_trait;
 use contracts::{
     authz::{Partition, parse_arn},
-    sqs::canonical_queue_arn,
     table::{
-        AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition, PutItemReq, QueryReq,
-        ReturnValues, TransactWriteAction, TransactWriteReq,
-        platform_specs::ESM_BY_POLL_STATE_INDEX,
+        AttributeValue, ConditionExpr, GetItemReq, Item, KeyCondition,
+        MAX_PLATFORM_WIRE_FRAME_BYTES, PutItemReq, QueryReq, ReturnValues, TransactWriteAction,
+        TransactWriteReq,
+        platform_specs::{ESM_BY_POLL_STATE_INDEX, FUNCTION_ROW_PAYLOAD_ATTR},
     },
 };
 
@@ -19,8 +21,13 @@ use super::{
 };
 use crate::{
     FunctionError, FunctionResult,
-    esm::record::{
-        EsmLease, EventSourceMappingRecord, EventSourceMappingState, LeasedEventSourceMapping,
+    aws::validation::MAX_ASYNC_PAYLOAD_BYTES,
+    esm::{
+        record::{
+            EsmLease, EventSource, EventSourceMappingRecord, EventSourceMappingState,
+            LeasedEventSourceMapping, scoped_source_arn,
+        },
+        schedule::PendingScheduleDispatch,
     },
     ports::{EsmLeaseRequest, EsmListQuery, EventSourceMappingStore, Page},
 };
@@ -28,8 +35,10 @@ use crate::{
 const POLL_STATE_ATTR: &str = "poll_state";
 const LEASE_OWNER_ATTR: &str = "lease_owner";
 const LEASE_EXPIRES_ATTR: &str = "lease_expires_at_ms";
+const PENDING_SCHEDULE_ATTR: &str = "pending_schedule_dispatch";
 const CLAIM_OWNER_ATTR: &str = "owner_uuid";
-const MAX_QUERY_LIMIT: usize = 512;
+// Budget for one schedule input per projected row, with room for row and frame overhead.
+const DISCOVERY_QUERY_LIMIT: usize = MAX_PLATFORM_WIRE_FRAME_BYTES / MAX_ASYNC_PAYLOAD_BYTES - 1;
 
 fn esm_pair_key(record: &EventSourceMappingRecord) -> FunctionResult<String> {
     let (source, mut target) = record.parsed_arns()?;
@@ -39,11 +48,11 @@ fn esm_pair_key(record: &EventSourceMappingRecord) -> FunctionResult<String> {
     // claims and their transactional uniqueness even when a record's spelling changes.
     target.partition = Partition::Aws;
     target.service = target.aws_wire_service().to_owned();
-    Ok(format!(
-        "{}|{}",
-        source.to_aws_arn(),
-        target.canonical_string()
-    ))
+    let source_key = match record.source {
+        EventSource::Sqs => source.to_aws_arn(),
+        EventSource::Schedule(_) => source.to_gamja_arn(),
+    };
+    Ok(format!("{source_key}|{}", target.canonical_string()))
 }
 
 fn claim_owner_condition(owner_uuid: &str) -> ConditionExpr {
@@ -63,6 +72,7 @@ fn duplicate_esm_error(event_source_arn: &str, function_arn: &str) -> FunctionEr
 struct EsmRow {
     row: Row<EventSourceMappingRecord>,
     lease: EsmLease,
+    pending_schedule: Option<PendingScheduleDispatch>,
 }
 
 fn decode_esm_row(item: Item) -> FunctionResult<EsmRow> {
@@ -74,6 +84,13 @@ fn decode_esm_row(item: Item) -> FunctionResult<EsmRow> {
         Some(AttributeValue::N(n)) => n.parse::<u64>().unwrap_or(0),
         _ => 0,
     };
+    let pending_schedule = match item.get(PENDING_SCHEDULE_ATTR) {
+        Some(AttributeValue::S(payload)) => {
+            Some(serde_json::from_str(payload).map_err(service_error)?)
+        }
+        None => None,
+        Some(_) => return Err(service_error("invalid pending schedule dispatch attribute")),
+    };
     let row = decode::<EventSourceMappingRecord>(item)?;
     Ok(EsmRow {
         row,
@@ -81,12 +98,13 @@ fn decode_esm_row(item: Item) -> FunctionResult<EsmRow> {
             owner,
             expires_at_ms,
         },
+        pending_schedule,
     })
 }
 
 fn matches_filter(record: &EventSourceMappingRecord, query: &EsmListQuery<'_>) -> bool {
     if let Some(src) = query.event_source_arn
-        && !canonical_queue_arn(&record.event_source_arn).is_ok_and(|stored| stored == src)
+        && !parse_arn(&record.event_source_arn).is_ok_and(|stored| stored.to_gamja_arn() == src)
     {
         return false;
     }
@@ -108,6 +126,7 @@ impl PlatformFunctionMetadataStore {
         &self,
         record: &EventSourceMappingRecord,
         lease: &EsmLease,
+        pending_schedule: Option<&PendingScheduleDispatch>,
     ) -> FunctionResult<Item> {
         let key = self
             .event_source_mappings
@@ -127,7 +146,23 @@ impl PlatformFunctionMetadataStore {
             LEASE_EXPIRES_ATTR.into(),
             AttributeValue::N(lease.expires_at_ms.to_string()),
         );
+        if let Some(pending) = pending_schedule {
+            item.insert(
+                PENDING_SCHEDULE_ATTR.into(),
+                AttributeValue::S(serde_json::to_string(pending).map_err(service_error)?),
+            );
+        }
         Ok(item)
+    }
+
+    fn put_esm_row(&self, row: &EsmRow) -> FunctionResult<bool> {
+        let req = PutItemReq {
+            table_id: self.event_source_mappings.id,
+            item: self.esm_item(&row.row.record, &row.lease, row.pending_schedule.as_ref())?,
+            condition: Some(row.row.cas(&row.row.record.revision_id)),
+            return_values: ReturnValues::None,
+        };
+        retry_item_lock(|| self.client.tables().put_item(&req))
     }
 
     fn read_esm_row(&self, namespace: &str, uuid: &str) -> FunctionResult<Option<EsmRow>> {
@@ -197,7 +232,7 @@ impl PlatformFunctionMetadataStore {
                 },
                 TransactWriteAction::Put {
                     table_id: self.event_source_mappings.id,
-                    item: self.esm_item(record, &EsmLease::default())?,
+                    item: self.esm_item(record, &EsmLease::default(), None)?,
                     condition: Some(self.event_source_mappings.existence(false)),
                 },
             ];
@@ -217,9 +252,16 @@ impl PlatformFunctionMetadataStore {
         old.row.record.check_revision(expected_revision_id)?;
         // Preserve lease ownership across disable so a running batch finishes draining
         // and explicitly releases the lease before another owner can take over.
-        let item = self.esm_item(record, &old.lease)?;
+        let mut record = record.clone();
+        if let (EventSource::Schedule(current), EventSource::Schedule(next)) =
+            (&old.row.record.source, &mut record.source)
+        {
+            // A slot claim can advance row_etag without changing the API revision.
+            next.last_fired_ms = current.last_fired_ms;
+        }
+        let item = self.esm_item(&record, &old.lease, old.pending_schedule.as_ref())?;
         let old_pair = esm_pair_key(&old.row.record)?;
-        let new_pair = esm_pair_key(record)?;
+        let new_pair = esm_pair_key(&record)?;
         if old_pair != new_pair {
             if self.claim_exists(&record.namespace, &new_pair)? {
                 return Err(duplicate_esm_error(
@@ -250,7 +292,7 @@ impl PlatformFunctionMetadataStore {
                 ],
             };
             if retry_item_lock(|| self.client.tables().transact_write(&req))? {
-                return Ok(record.clone());
+                return Ok(record);
             }
             if self.claim_exists(&record.namespace, &new_pair)? {
                 return Err(duplicate_esm_error(
@@ -269,7 +311,7 @@ impl PlatformFunctionMetadataStore {
             return_values: ReturnValues::None,
         };
         if retry_item_lock(|| self.client.tables().put_item(&req))? {
-            Ok(record.clone())
+            Ok(record)
         } else {
             Err(FunctionError::PreconditionFailed(
                 "The Revision Id provided does not match the latest Revision Id".into(),
@@ -338,26 +380,33 @@ impl PlatformFunctionMetadataStore {
             key_condition,
             index_name: Some(ESM_BY_POLL_STATE_INDEX.into()),
             filter: None,
-            projection_expr: None,
+            projection_expr: Some(format!(
+                "namespace, uuid, {POLL_STATE_ATTR}, {FUNCTION_ROW_PAYLOAD_ATTR}, row_etag, {LEASE_OWNER_ATTR}, {LEASE_EXPIRES_ATTR}"
+            )),
             expr_attr_names: Default::default(),
             consistent_read: false,
             scan_index_forward: true,
-            limit: max_items.saturating_add(1).clamp(1, MAX_QUERY_LIMIT),
+            limit: max_items.saturating_add(1).clamp(1, DISCOVERY_QUERY_LIMIT),
             exclusive_start_key: None,
         };
         let mut items = Vec::new();
-        loop {
-            let page = self.client.tables().query(&query).map_err(service_error)?;
+        let has_more = 'pages: loop {
+            let page = match self.client.tables().query(&query) {
+                // The Table RPC reports an oversized frame as InvalidArgument.
+                // Retry this read with the same cursor and a smaller row budget.
+                Err(model::Error::InvalidArgument(_)) if query.limit > 1 => {
+                    query.limit /= 2;
+                    continue;
+                }
+                result => result.map_err(service_error)?,
+            };
             for item in page.items {
                 let decoded = decode_esm_row(item)?;
                 if decoded.row.record.state != EventSourceMappingState::Enabled {
                     continue;
                 }
                 if items.len() == max_items {
-                    return Ok(Page {
-                        items,
-                        has_more: true,
-                    });
+                    break 'pages true;
                 }
                 items.push(LeasedEventSourceMapping {
                     record: decoded.row.record,
@@ -365,13 +414,11 @@ impl PlatformFunctionMetadataStore {
                 });
             }
             let Some(cursor) = page.last_evaluated_key else {
-                return Ok(Page {
-                    items,
-                    has_more: false,
-                });
+                break false;
             };
             query.exclusive_start_key = Some(cursor);
-        }
+        };
+        Ok(Page { items, has_more })
     }
 
     fn acquire_or_renew_lease_sync(
@@ -383,7 +430,7 @@ impl PlatformFunctionMetadataStore {
         ttl_ms: u64,
     ) -> FunctionResult<Option<EventSourceMappingRecord>> {
         self.retry(|| {
-            let Some(old) = self.read_esm_row(namespace, uuid)? else {
+            let Some(mut old) = self.read_esm_row(namespace, uuid)? else {
                 return Ok(Some(None));
             };
             if old.row.record.state != EventSourceMappingState::Enabled {
@@ -392,36 +439,24 @@ impl PlatformFunctionMetadataStore {
             if !old.lease.is_available_for(owner, now_ms) {
                 return Ok(Some(None));
             }
-            let next_lease = EsmLease {
+            old.lease = EsmLease {
                 owner: Some(owner.to_owned()),
                 expires_at_ms: now_ms.saturating_add(ttl_ms),
             };
-            let req = PutItemReq {
-                table_id: self.event_source_mappings.id,
-                item: self.esm_item(&old.row.record, &next_lease)?,
-                condition: Some(old.row.cas(&old.row.record.revision_id)),
-                return_values: ReturnValues::None,
-            };
-            Ok(retry_item_lock(|| self.client.tables().put_item(&req))?
-                .then_some(Some(old.row.record)))
+            Ok(self.put_esm_row(&old)?.then_some(Some(old.row.record)))
         })
     }
 
     fn release_lease_sync(&self, namespace: &str, uuid: &str, owner: &str) -> FunctionResult<()> {
         self.retry(|| {
-            let Some(old) = self.read_esm_row(namespace, uuid)? else {
+            let Some(mut old) = self.read_esm_row(namespace, uuid)? else {
                 return Ok(Some(()));
             };
             if old.lease.owner.as_deref() != Some(owner) {
                 return Ok(Some(()));
             }
-            let req = PutItemReq {
-                table_id: self.event_source_mappings.id,
-                item: self.esm_item(&old.row.record, &EsmLease::default())?,
-                condition: Some(old.row.cas(&old.row.record.revision_id)),
-                return_values: ReturnValues::None,
-            };
-            Ok(retry_item_lock(|| self.client.tables().put_item(&req))?.then_some(()))
+            old.lease = EsmLease::default();
+            Ok(self.put_esm_row(&old)?.then_some(()))
         })
     }
 
@@ -433,22 +468,15 @@ impl PlatformFunctionMetadataStore {
         now_ms: u64,
     ) -> FunctionResult<()> {
         self.retry(|| {
-            let Some(old) = self.read_esm_row(namespace, uuid)? else {
+            let Some(mut old) = self.read_esm_row(namespace, uuid)? else {
                 return Ok(Some(()));
             };
             if old.row.record.last_processing_result == result {
                 return Ok(Some(()));
             }
-            let mut updated = old.row.record.clone();
-            updated.last_processing_result = result.to_owned();
-            updated.last_modified_ms = now_ms;
-            let req = PutItemReq {
-                table_id: self.event_source_mappings.id,
-                item: self.esm_item(&updated, &old.lease)?,
-                condition: Some(old.row.cas(&old.row.record.revision_id)),
-                return_values: ReturnValues::None,
-            };
-            Ok(retry_item_lock(|| self.client.tables().put_item(&req))?.then_some(()))
+            old.row.record.last_processing_result = result.to_owned();
+            old.row.record.last_modified_ms = now_ms;
+            Ok(self.put_esm_row(&old)?.then_some(()))
         })
     }
 }
@@ -503,9 +531,13 @@ impl EventSourceMappingStore for PlatformFunctionMetadataStore {
         // Normalize filters once, independently of the stored record's spelling.
         let src = query
             .event_source_arn
-            .map(canonical_queue_arn)
-            .transpose()
-            .map_err(|_| FunctionError::invalid("Invalid EventSourceArn"))?;
+            .map(|raw| {
+                let arn =
+                    parse_arn(raw).map_err(|_| FunctionError::invalid("Invalid EventSourceArn"))?;
+                scoped_source_arn(raw, &arn.region, query.namespace)
+                    .map(|source| source.to_gamja_arn())
+            })
+            .transpose()?;
         let fn_arn = query
             .function_arn
             .map(|raw| parse_arn(raw).map(|arn| arn.to_gamja_arn()))

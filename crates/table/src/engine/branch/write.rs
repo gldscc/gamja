@@ -7,16 +7,21 @@ use crate::{
             TableBranchViewExt, apply_branch_transition, is_main_latest_context,
             require_writable_branch, selector_from_context,
         },
+        codec::row_is_expired,
         pipeline::{PreparedDelete, PreparedPut, PreparedUpdate, check_condition},
         projection::enforce_split_range_snapshot,
-        write_tx::TableWriteTx,
+        write_tx::{StagedValue, TableWriteTx},
     },
     expr::{CompiledCondition, compute_put_delete_return},
     keys,
 };
 use branch::{
-    View, is_main_latest_selector,
-    keys::{OVERLAY_TOMBSTONE, PIN, TS, branch_hist_key, branch_ts_key, encode_live_value},
+    BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
+    DEFAULT_BACKFILL_BATCH, DEFAULT_PRUNE_BATCH, PruneOwner, View, is_main_latest_selector,
+    keys::{
+        HIST_GEN_MARKER, HIST_GEN_MARKER_VALUE, HistoryChangeKind, OVERLAY_TOMBSTONE, PIN, TS,
+        branch_hist_pair_keys, branch_ts_key, encode_live_value,
+    },
 };
 use contracts::{
     branch::{BranchId, BranchSelector},
@@ -30,7 +35,8 @@ use model::{
     hash::{FxIntHasher, splitmix64},
 };
 use parking_lot::Mutex;
-use std::hash::Hasher;
+use std::{collections::BTreeMap, hash::Hasher};
+use volume::{PAGE_BYTES, Snapshot, tree::BulkEstimate};
 
 const BRANCH_OVERLAY_LOCK_SHARDS: usize = 64;
 static BRANCH_OVERLAY_LOCKS: [CachePadded<Mutex<()>>; BRANCH_OVERLAY_LOCK_SHARDS] =
@@ -40,6 +46,14 @@ fn branch_lock_shard(branch_id: &BranchId) -> usize {
     let mut hasher = FxIntHasher::default();
     hasher.write(branch_id.as_str().as_bytes());
     (splitmix64(hasher.finish()) as usize) & (BRANCH_OVERLAY_LOCK_SHARDS - 1)
+}
+
+// Each captured table key adds a preimage and a generation-index entry.
+const HISTORY_OPS_PER_KEY: usize = 2;
+const WRITE_BYTE_LIMIT_ERROR: &str = "table write exceeds the raw byte limit";
+
+fn main_history_active(snap: &Snapshot) -> bool {
+    snap.may_contain_prefix(PIN) || snap.may_contain_prefix(TS)
 }
 
 struct BranchItemWrite<'a> {
@@ -61,36 +75,278 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
         let gen_num = self.execute_write_tx(TableId(0), &ctx, |tx| {
-            let gen_num = tx
+            let snap = tx
                 .snapshot_ref()
-                .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?
-                .generation();
+                .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+            let gen_num = snap.generation();
+            let stamp_marker = branch::should_stamp_ready_marker(snap)?;
             tx.put_branch_kv(
                 &branch_ts_key(timestamp_ms, gen_num),
                 &gen_num.to_be_bytes(),
             )?;
+            if stamp_marker {
+                tx.put_branch_kv(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
+            }
             Ok(gen_num)
         })?;
         self.bridge.after_commit(&ctx, self.store.generation()?)?;
         Ok(gen_num)
     }
 
-    /// Stage COW pre-images into `wtx` for mutated `main` keys when active branches or timestamps exist.
+    /// Enumerate main-trunk keys modified strictly after `base_generation` via `\x82branch_hgen/`.
+    ///
+    /// Fails closed with retryable [`branch::BranchHistoryIndexPending`] until the history index
+    /// format marker is committed.
+    pub fn changed_since(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<ChangePage> {
+        let snap = self.store.snapshot()?;
+        branch::changed_since(&snap, key_prefix, base_generation, cursor, limit)
+    }
+
+    /// Identical to [`Self::changed_since`], also returning seek and index-key read counters.
+    pub fn changed_since_counted(
+        &self,
+        key_prefix: Option<&[u8]>,
+        base_generation: u64,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(ChangePage, ChangeScanStats)> {
+        let snap = self.store.snapshot()?;
+        branch::changed_since_counted(&snap, key_prefix, base_generation, cursor, limit)
+    }
+
+    /// Last open-time backfill failure, shared across engine clones until a retry finishes.
+    /// The durable marker alone governs query readiness. Retry one bounded batch with
+    /// [Self::backfill_branch_history_index_step] and check its `finished` flag.
+    pub fn branch_history_backfill_error(&self) -> Option<std::sync::Arc<Error>> {
+        self.history_backfill_error.lock().clone()
+    }
+
+    /// Execute one bounded, crash-resumable backfill batch from `\x82branch_hist/` to
+    /// `\x82branch_hgen/` through this engine's [`contracts::storage::KvDurabilityPort`].
+    pub fn backfill_branch_history_index_step(
+        &self,
+        batch_limit: usize,
+    ) -> Result<BackfillStepReport> {
+        branch::backfill_history_index_step_with(&self.store, batch_limit, |ops| {
+            self.commit_branch_backfill_ops(ops)
+        })
+        .inspect(|step| {
+            if step.finished {
+                self.history_backfill_error.lock().take();
+            }
+        })
+    }
+
+    /// Run resumable `\x82branch_hist/` -> `\x82branch_hgen/` backfill to completion.
+    pub fn backfill_branch_history_index(&self) -> Result<BackfillReport> {
+        branch::backfill_history_index_with(&self.store, DEFAULT_BACKFILL_BATCH, |ops| {
+            self.commit_branch_backfill_ops(ops)
+        })
+        .inspect(|_| {
+            self.history_backfill_error.lock().take();
+        })
+    }
+
+    /// Run open-time backfill only when pre-existing branch history or pins exist without the
+    /// ready marker, guaranteeing zero writes on unbranched or already-indexed stores.
+    pub(crate) fn backfill_branch_history_index_if_needed(&self) -> Result<()> {
+        let snap = self.store.snapshot()?;
+        if !branch::needs_history_index_backfill(&snap)? {
+            return Ok(());
+        }
+        drop(snap);
+        self.backfill_branch_history_index()?;
+        Ok(())
+    }
+
+    /// Atomically prune Table-owned (`\x82tbl/*`) `\x82branch_hist/` and `\x82branch_hgen/` entries
+    /// with `write_gen <= max_gen_inclusive` (or all retained Table history when `None`).
+    pub fn prune_branch_history_through(&self, max_gen_inclusive: Option<u64>) -> Result<usize> {
+        branch::prune_history_through_with(
+            &self.store,
+            PruneOwner::Table,
+            max_gen_inclusive,
+            DEFAULT_PRUNE_BATCH,
+            |keys| self.commit_branch_delete_keys(keys),
+        )
+    }
+
+    /// Atomically prune unretained Table-owned (`\x82tbl/*`) `\x82branch_hist/` and
+    /// `\x82branch_hgen/` entries, preserving history required by both active branch pins
+    /// (`\x82branch_pin/`) and retained timestamps (`\x82branch_ts/`).
+    pub fn prune_unpinned_branch_history(&self) -> Result<usize> {
+        branch::prune_unretained_history_with(
+            &self.store,
+            PruneOwner::Table,
+            DEFAULT_PRUNE_BATCH,
+            |keys| self.commit_branch_delete_keys(keys),
+        )
+    }
+
+    fn commit_branch_backfill_ops(&self, ops: &[BackfillOp]) -> Result<()> {
+        if ops.is_empty() {
+            return Ok(());
+        }
+        let ctx = WriteContext {
+            table_id: TableId(0),
+            kind: WriteOpKind::BranchHistoryIndex,
+        };
+        self.bridge.before_write(&ctx)?;
+        self.execute_write_tx(TableId(0), &ctx, |tx| {
+            for op in ops {
+                match op {
+                    BackfillOp::Put(k, v) => tx.put_branch_kv(k, v)?,
+                    BackfillOp::Delete(k) => tx.delete_branch_kv(k)?,
+                }
+            }
+            Ok(())
+        })?;
+        self.bridge.after_commit(&ctx, self.store.generation()?)
+    }
+
+    fn commit_branch_delete_keys(&self, keys_to_delete: &[Vec<u8>]) -> Result<()> {
+        if keys_to_delete.is_empty() {
+            return Ok(());
+        }
+        let ctx = WriteContext {
+            table_id: TableId(0),
+            kind: WriteOpKind::BranchHistoryIndex,
+        };
+        self.bridge.before_write(&ctx)?;
+        self.execute_write_tx(TableId(0), &ctx, |tx| {
+            for key in keys_to_delete {
+                tx.delete_branch_kv(key)?;
+            }
+            Ok(())
+        })?;
+        self.bridge.after_commit(&ctx, self.store.generation()?)
+    }
+
+    /// Reserve history operations before admitting table mutations into the write overlay.
+    pub(crate) fn limit_table_write_ops(&self, tx: &mut TableWriteTx) -> Result<()> {
+        let snap = tx
+            .snapshot_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        let raw_limit = self.store.limits().write_limit().operations;
+        let table_limit = if main_history_active(snap) {
+            let overhead = 1 + usize::from(branch::should_stamp_ready_marker(snap)?);
+            raw_limit.saturating_sub(overhead) / (1 + HISTORY_OPS_PER_KEY)
+        } else {
+            raw_limit
+        };
+        tx.set_table_op_limit(table_limit);
+        Ok(())
+    }
+
+    pub(crate) const HISTORY_WRITE_PAGE_LIMIT_ERROR: &str =
+        "item too large for a history-bearing write on this table";
+
+    pub(crate) fn is_write_byte_limit_error(error: &Error) -> bool {
+        matches!(error, Error::InvalidArgument(message) if message.as_ref() == WRITE_BYTE_LIMIT_ERROR)
+    }
+
+    /// Check the raw byte charge of the current batch overlay, including history added at commit.
+    /// Preimage costs are reusable across savepoints and probes on the same snapshot.
+    pub(crate) fn validate_batch_write_bytes(
+        &self,
+        tx: &TableWriteTx,
+        preimage_sizes: &mut BTreeMap<Vec<u8>, [(usize, usize); 2]>,
+        can_split: bool,
+    ) -> Result<()> {
+        let snap = tx
+            .snapshot_ref()
+            .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
+        let limit = self.store.limits().write_limit().bytes;
+        let mut table_ops = tx.staged_table_ops().peekable();
+        let capture_history = main_history_active(snap) && table_ops.peek().is_some();
+        // Use the bulk estimate as an additional cut for history-bearing CoW chunks.
+        // The CoW writer enforces the physical page limit for every commit.
+        let mut pages = (capture_history && can_split).then(BulkEstimate::default);
+        let mut bytes = 0usize;
+        let mut charge = |key_len, value_len| -> Result<()> {
+            bytes += key_len + value_len;
+            if let Some(estimate) = &mut pages {
+                estimate.add(key_len, value_len)?;
+            }
+            Ok(())
+        };
+        for (key, value) in &tx.staged {
+            let value_len = match value {
+                StagedValue::Put { bytes, .. } => bytes.len(),
+                StagedValue::Delete => 0,
+            };
+            charge(key.len(), value_len)?;
+        }
+        if capture_history {
+            // Both the timestamp and generation have fixed-width encodings.
+            charge(branch_ts_key(0, 0).len(), size_of::<u64>())?;
+            if branch::should_stamp_ready_marker(snap)? {
+                charge(HIST_GEN_MARKER.len(), HIST_GEN_MARKER_VALUE.len())?;
+            }
+            for (key, change_is_put) in table_ops {
+                let sizes = if let Some(&sizes) = preimage_sizes.get(key) {
+                    sizes
+                } else {
+                    let (preimage, change_key) = branch_hist_pair_keys(key, 0)?;
+                    let preimage_len = snap
+                        .get_with(key, |raw| Ok(encode_live_value(raw)?.len()))?
+                        .unwrap_or([OVERLAY_TOMBSTONE].len());
+                    let change = if change_is_put {
+                        HistoryChangeKind::Put
+                    } else {
+                        HistoryChangeKind::Delete
+                    };
+                    let sizes = [
+                        (preimage.len(), preimage_len),
+                        (change_key.len(), change.encode().len()),
+                    ];
+                    preimage_sizes.insert(key.to_vec(), sizes);
+                    sizes
+                };
+                for (key_len, value_len) in sizes {
+                    charge(key_len, value_len)?;
+                }
+            }
+        }
+        let exceeds_page_budget = match pages {
+            Some(estimate) => estimate.pages_upper_bound()? > (limit / PAGE_BYTES) as u64,
+            None => false,
+        };
+        if bytes > limit || exceeds_page_budget {
+            return Err(Error::InvalidArgument(WRITE_BYTE_LIMIT_ERROR.into()));
+        }
+        Ok(())
+    }
+
+    /// Stage COW pre-images and generation-ordered change index entries into `wtx` for mutated
+    /// `main` keys when active branches or timestamps exist.
     pub(crate) fn stage_main_preimages_if_branched(&self, wtx: &mut TableWriteTx) -> Result<()> {
         let Some(snap) = wtx.snapshot_ref() else {
             return Ok(());
         };
-        if !snap.may_contain_prefix(PIN) && !snap.may_contain_prefix(TS) {
+        if !main_history_active(snap) {
             return Ok(());
         }
         let snap_gen = snap.generation();
-        let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
-        for key in wtx.staged_table_keys() {
+        let stamp_marker = branch::should_stamp_ready_marker(snap)?;
+        let mut keys_to_capture: Vec<(Vec<u8>, Option<Vec<u8>>, HistoryChangeKind)> = Vec::new();
+        for (key, is_put) in wtx.staged_table_ops() {
             let encoded = match snap.get(key)? {
                 Some(v) => Some(encode_live_value(&v)?),
                 None => None,
             };
-            keys_to_capture.push((key.to_vec(), encoded));
+            let change = if is_put {
+                HistoryChangeKind::Put
+            } else {
+                HistoryChangeKind::Delete
+            };
+            keys_to_capture.push((key.to_vec(), encoded, change));
         }
         if keys_to_capture.is_empty() {
             return Ok(());
@@ -98,10 +354,14 @@ impl TableEngine {
         let now_ms = (self.now_ms)();
         let cur_gen = self.store.generation().unwrap_or(snap_gen).max(snap_gen);
         let write_gen = cur_gen.saturating_add(1);
-        for (k, encoded_opt) in &keys_to_capture {
-            let hk = branch_hist_key(k, write_gen)?;
+        for (k, encoded_opt, change) in &keys_to_capture {
+            let (hk, hgk) = branch_hist_pair_keys(k, write_gen)?;
             let val = encoded_opt.as_deref().unwrap_or(&[OVERLAY_TOMBSTONE]);
             wtx.put_branch_kv(&hk, val)?;
+            wtx.put_branch_kv(&hgk, &change.encode())?;
+        }
+        if stamp_marker {
+            wtx.put_branch_kv(HIST_GEN_MARKER, &HIST_GEN_MARKER_VALUE)?;
         }
         wtx.put_branch_kv(&branch_ts_key(now_ms, write_gen), &write_gen.to_be_bytes())
     }
@@ -109,7 +369,7 @@ impl TableEngine {
     fn execute_branch_item_write<T>(
         &self,
         write: BranchItemWrite<'_>,
-        apply: impl FnOnce(&mut TableWriteTx, Option<&Item>) -> Result<T>,
+        apply: impl FnOnce(&mut TableWriteTx, Option<&Item>, Option<&Item>) -> Result<T>,
     ) -> Result<T> {
         let ctx = WriteContext {
             table_id: write.table_id,
@@ -127,12 +387,16 @@ impl TableEngine {
                 let view = View::open(snap, write.sel)?;
                 enforce_split_range_snapshot(snap, write.table_id, &write.key.pk)?;
                 let r_key = keys::row_key(write.table_id, write.key)?;
-                let old_item = match view.get_key(snap, &r_key)? {
-                    Some(raw) => Some(view.decode_row(snap, tx.slab_port(), &raw)?),
-                    None => None,
-                };
-                check_condition(write.cond, old_item.as_ref(), write.cond_check)?;
-                apply(tx, old_item.as_ref())
+                let raw = view.get_key(snap, &r_key)?;
+                let old_item = raw
+                    .as_ref()
+                    .map(|raw| view.decode_row(snap, tx.slab_port(), raw))
+                    .transpose()?;
+                let logical_old = old_item
+                    .as_ref()
+                    .filter(|_| raw.as_ref().is_some_and(|raw| !row_is_expired(raw)));
+                check_condition(write.cond, logical_old, write.cond_check)?;
+                apply(tx, old_item.as_ref(), logical_old)
             })?
         };
         pending.flush();
@@ -175,9 +439,9 @@ impl TableEngine {
                 cond_check: ConditionCheck::Put,
                 kind: WriteOpKind::PutItem,
             },
-            |tx, old_item| {
+            |tx, old_item, logical_old| {
                 apply_branch_transition(tx, &branch_id, &schema, &key, old_item, Some(&req.item))?;
-                compute_put_delete_return(req.return_values, old_item, Some(&req.item))
+                compute_put_delete_return(req.return_values, logical_old, Some(&req.item))
             },
         )?;
         Ok(PutItemResp {
@@ -223,9 +487,9 @@ impl TableEngine {
                 cond_check: ConditionCheck::Update,
                 kind: WriteOpKind::UpdateItem,
             },
-            |tx, old_item| {
+            |tx, old_item, logical_old| {
                 let (new_item, returned) = compiled_update.apply(
-                    old_item,
+                    logical_old,
                     &req.key,
                     &schema.key_schema,
                     req.return_values,
@@ -280,11 +544,11 @@ impl TableEngine {
                 cond_check: ConditionCheck::Delete,
                 kind: WriteOpKind::DeleteItem,
             },
-            |tx, old_item| {
+            |tx, old_item, logical_old| {
                 if old_item.is_some() {
                     apply_branch_transition(tx, &branch_id, &schema, &req.key, old_item, None)?;
                 }
-                compute_put_delete_return(req.return_values, old_item, None)
+                compute_put_delete_return(req.return_values, logical_old, None)
             },
         )?;
         Ok(DeleteItemResp {

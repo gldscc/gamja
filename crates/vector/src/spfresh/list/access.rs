@@ -4,9 +4,7 @@
 
 use super::super::codec::{decode_posting_list, encode_posting_list};
 use super::PostingList;
-use crate::{
-    Error, QuantizerKind, RawEncoding, Result, f16::decode_f16_le, rabitq4::binary_code_bytes,
-};
+use crate::{Error, QuantizerKind, Result, rabitq4::binary_code_bytes};
 
 impl PostingList {
     /// Returns the per-vector byte stride of derived 1-bit sign codes (`0` when not `RaBitQ4`).
@@ -30,10 +28,13 @@ impl PostingList {
                 "extract_raw_f32 output dimension mismatch".into(),
             ));
         }
-        let raw_stride = self.spec.raw_encoding.bytes_per_vec(self.spec.dim);
-        let raw_slice = &self.raw_vecs[slot * raw_stride..(slot + 1) * raw_stride];
-        decode_raw_to_f32(self.spec.raw_encoding, raw_slice, out);
-        Ok(())
+        let encoding = self.spec.raw_encoding;
+        let stride = encoding.bytes_per_vec(self.spec.dim);
+        let raw = (slot + 1)
+            .checked_mul(stride)
+            .and_then(|end| self.raw_vecs.get(end - stride..end))
+            .ok_or_else(|| Error::corruption("posting list raw vector slot out of bounds"))?;
+        encoding.decode_slice_to_f32(raw, out)
     }
 
     /// Serializes this posting list to `GJSPFR01` bytes with a trailing 32-byte BLAKE3 digest.
@@ -44,17 +45,5 @@ impl PostingList {
     /// Decodes `GJSPFR01` bytes and verifies the trailing 32-byte BLAKE3 digest fail-closed.
     pub fn decode(bytes: &[u8]) -> Result<Self> {
         decode_posting_list(bytes)
-    }
-}
-
-pub(crate) fn decode_raw_to_f32(encoding: RawEncoding, raw: &[u8], out: &mut [f32]) {
-    match encoding {
-        RawEncoding::Float32 => {
-            let (chunks, _) = raw.as_chunks::<4>();
-            for (src, dst) in chunks.iter().zip(out.iter_mut()) {
-                *dst = f32::from_le_bytes(*src);
-            }
-        }
-        RawEncoding::Float16 => decode_f16_le(raw, out),
     }
 }

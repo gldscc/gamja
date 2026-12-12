@@ -2,7 +2,9 @@
 //! IAM-scoped User Space Wave 2.5 HTTP router (`/console/api/user/*`).
 
 mod catalogs;
+mod events_stream;
 mod exact;
+mod rdb;
 mod routes;
 mod tables;
 mod volumes_webhooks;
@@ -134,6 +136,7 @@ impl UserRouterState {
         .await?;
         let branch_hdr = parse_branch_header(req.headers())?;
         let as_of_hdr = parse_as_of_header(req.headers())?;
+        let last_event_id = events_stream::parse_last_event_id(req.headers())?;
         if let Some(ref b) = branch_hdr {
             self.user_ops
                 .validate_user_branch_selector(&auth, Some(b))
@@ -144,6 +147,18 @@ impl UserRouterState {
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty() && *s != contracts::branch::MAIN_BRANCH);
+
+        if method.is_get() && path == events_stream::USER_EVENTS_STREAM_PATH {
+            return self
+                .handle_user_events_stream(
+                    &auth,
+                    &query,
+                    last_event_id.as_deref(),
+                    normalized_branch,
+                    as_of_hdr,
+                )
+                .await;
+        }
 
         let body_bytes = if method.is_post() {
             read_json_body(req).await?
@@ -218,6 +233,10 @@ impl UserRouterState {
                 )
                 .await
             }
+            UserDomain::Rdb => {
+                ctx.reject_unsupported_branch()?;
+                self.dispatch_user_rdb(ctx, sub_path).await
+            }
         }
     }
 }
@@ -240,6 +259,7 @@ mod tests {
             "/console/api/user/registry/repositories",
             "/console/api/user/sts/credentials",
             "/console/api/user/endpoints",
+            "/console/api/user/events/stream",
             "/console/api/user/tables",
             "/console/api/user/tables/orders/items/query",
             "/console/api/user/volumes",

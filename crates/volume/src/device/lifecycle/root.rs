@@ -10,7 +10,10 @@ pub(super) struct RootSelection {
 }
 
 impl RootSelection {
-    pub(super) fn read(file: &IoFile, header: &DeviceHeader) -> Result<Self> {
+    pub(super) fn read(
+        header: &DeviceHeader,
+        mut read_page: impl FnMut(u64, &mut [u8; PAGE_BYTES]) -> Result<()>,
+    ) -> Result<Self> {
         if !header.control || header.id != 0 {
             return Err(Error::Corruption("invalid control member identity".into()));
         }
@@ -19,7 +22,7 @@ impl RootSelection {
         let mut roots = Vec::with_capacity(2);
         for (slot, offset) in format::ROOT_OFFSETS.iter().enumerate() {
             let mut bytes = [0; PAGE_BYTES];
-            io::read(file, *offset, &mut bytes)?;
+            read_page(*offset, &mut bytes)?;
             if let Ok(root) = Root::decode(&bytes)
                 && root.group == group
                 && root.control == control
@@ -31,7 +34,7 @@ impl RootSelection {
         for (bank, offsets) in format::WITNESS_BANKS.iter().enumerate() {
             for &offset in offsets {
                 let mut bytes = [0; PAGE_BYTES];
-                io::read(file, offset, &mut bytes)?;
+                read_page(offset, &mut bytes)?;
                 if let Ok(witness) = Witness::decode(&bytes)
                     && witness.group == group
                 {

@@ -12,6 +12,7 @@ pub(super) enum UserExactRoute {
     RegistryCreateRepo,
     StsCredentials,
     Endpoints,
+    EventsStream,
 }
 
 pub(super) struct ExactRouteSpec {
@@ -56,6 +57,11 @@ pub(super) const EXACT_ROUTES: &[ExactRouteSpec] = &[
         path: "/console/api/user/endpoints",
         route: UserExactRoute::Endpoints,
     },
+    ExactRouteSpec {
+        method: UserRouteMethod::Get,
+        path: "/console/api/user/events/stream",
+        route: UserExactRoute::EventsStream,
+    },
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -66,6 +72,7 @@ pub(super) enum UserDomain {
     Branches,
     Projections,
     AutoRag,
+    Rdb,
 }
 
 pub(super) struct DomainRouteSpec {
@@ -104,6 +111,11 @@ pub(super) const DOMAIN_ROUTES: &[DomainRouteSpec] = &[
         base_path: "/console/api/user/autorag",
         prefix: "/console/api/user/autorag/",
         domain: UserDomain::AutoRag,
+    },
+    DomainRouteSpec {
+        base_path: "/console/api/user/rdb",
+        prefix: "/console/api/user/rdb/",
+        domain: UserDomain::Rdb,
     },
 ];
 

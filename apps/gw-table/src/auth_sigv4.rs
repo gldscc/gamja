@@ -17,7 +17,10 @@ use auth::{
 use contracts::authz::{Arn, ContextNeeds};
 use gateway_kit::{
     security::{FrontDoorTransport, SecuritySyncTracker},
-    sigv4::{GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput},
+    sigv4::{
+        GatewaySigV4Authorizer, GatewaySigV4Error, QuarantineMode, SigV4AuthzInput,
+        VerificationFreshness,
+    },
 };
 use http::HeaderMap;
 use serde_json::Value;
@@ -30,10 +33,10 @@ const ALLOWED_SERVICES: &[&str] = &["dynamodb", "gamjavector"];
 pub struct AuthIdentity {
     pub access_key: String,
     pub principal: String,
+    pub namespace: String,
 }
 
 /// Optional per-request context passed to `SigV4Verifier` for lazy `LeadingKeys` / network conditions.
-#[derive(Default)]
 pub struct TableAuthContext<'a> {
     pub op: Option<TargetOp>,
     pub body: Option<&'a Arc<Value>>,
@@ -41,6 +44,21 @@ pub struct TableAuthContext<'a> {
     pub source_ip: Option<IpAddr>,
     pub secure_transport: Option<bool>,
     pub request_id: Option<contracts::RequestId>,
+    pub freshness: VerificationFreshness,
+}
+
+impl Default for TableAuthContext<'_> {
+    fn default() -> Self {
+        Self {
+            op: None,
+            body: None,
+            executor: None,
+            source_ip: None,
+            secure_transport: None,
+            request_id: None,
+            freshness: VerificationFreshness::CachedDataPlane,
+        }
+    }
 }
 
 struct LeadingKeysContext {
@@ -125,10 +143,11 @@ impl SigV4Verifier {
     ) -> Result<AuthIdentity, DynamoError> {
         let verified = self
             .inner
-            .verify_session_at(
+            .verify_session_at_with_freshness(
                 request,
                 QuarantineMode::WriteOrConfiguredReads { is_write },
                 now_secs,
+                ctx.freshness,
             )
             .await
             .map_err(map_gateway_error)?;
@@ -161,7 +180,7 @@ impl SigV4Verifier {
         };
 
         self.inner
-            .authorize_session_with_loader(
+            .authorize_session_with_loader_freshness(
                 &verified,
                 SigV4AuthzInput {
                     passed_to_service: None,
@@ -176,12 +195,93 @@ impl SigV4Verifier {
                     request_id: ctx.request_id,
                 },
                 Some(loader),
+                ctx.freshness,
             )
             .await
             .map_err(map_gateway_error)?;
 
+        let namespace = verified.namespace().to_owned();
         Ok(AuthIdentity {
             access_key: verified.access_key,
+            namespace,
+            principal: verified.session.credential.principal,
+        })
+    }
+
+    /// Verify SigV4 and authorize `action` against an explicit canonical `resource_arn`
+    /// (used by DynamoDB Streams operations targeting stream ARNs).
+    pub async fn verify_and_authorize_resource_arn_ctx(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        resource_arn: String,
+        is_write: bool,
+        ctx: &TableAuthContext<'_>,
+    ) -> Result<AuthIdentity, DynamoError> {
+        let now_secs = model::time::now_secs();
+        let verified = self
+            .inner
+            .verify_session_at_with_freshness(
+                request,
+                QuarantineMode::WriteOrConfiguredReads { is_write },
+                now_secs,
+                ctx.freshness,
+            )
+            .await
+            .map_err(map_gateway_error)?;
+
+        self.inner
+            .authorize_session_with_loader_freshness::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>(
+                &verified,
+                SigV4AuthzInput {
+                    passed_to_service: None,
+                    source_arn: None,
+                    source_account: None,
+                    action: action.to_owned(),
+                    resource_arn,
+                    resource_policy_json: None,
+                    resource_policy_namespace: None,
+                    transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
+                    deny_message: "caller policy denies requested table stream operation",
+                    request_id: ctx.request_id,
+                },
+                None,
+                ctx.freshness,
+            )
+            .await
+            .map_err(map_gateway_error)?;
+
+        let namespace = verified.namespace().to_owned();
+        Ok(AuthIdentity {
+            access_key: verified.access_key,
+            namespace,
+            principal: verified.session.credential.principal,
+        })
+    }
+
+    /// Verify SigV4 authentication without policy evaluation (used to prevent unauthenticated
+    /// error-oracle responses when a caller supplies a malformed or tampered stream token).
+    pub async fn verify_session_only_ctx(
+        &self,
+        request: SigV4Request<'_>,
+        is_write: bool,
+        ctx: &TableAuthContext<'_>,
+    ) -> Result<AuthIdentity, DynamoError> {
+        let now_secs = model::time::now_secs();
+        let verified = self
+            .inner
+            .verify_session_at_with_freshness(
+                request,
+                QuarantineMode::WriteOrConfiguredReads { is_write },
+                now_secs,
+                ctx.freshness,
+            )
+            .await
+            .map_err(map_gateway_error)?;
+        let namespace = verified.namespace().to_owned();
+        Ok(AuthIdentity {
+            access_key: verified.access_key,
+            namespace,
             principal: verified.session.credential.principal,
         })
     }
@@ -441,9 +541,7 @@ mod tests {
             op: Some(TargetOp::BatchGetItem),
             body: Some(&body),
             executor: Some(&executor),
-            source_ip: None,
-            secure_transport: None,
-            request_id: None,
+            ..Default::default()
         };
 
         // Prove per-table loader contexts share the exact same Arc<Value> allocation (zero deep copy).
@@ -515,9 +613,7 @@ mod tests {
             op: Some(TargetOp::BatchGetItem),
             body: Some(&allowed_body),
             executor: Some(&executor),
-            source_ip: None,
-            secure_transport: None,
-            request_id: None,
+            ..Default::default()
         };
         for table in ["orders", "users"] {
             verifier
@@ -549,9 +645,7 @@ mod tests {
             op: Some(TargetOp::BatchGetItem),
             body: Some(&denied_body),
             executor: Some(&executor),
-            source_ip: None,
-            secure_transport: None,
-            request_id: None,
+            ..Default::default()
         };
         verifier
             .verify_and_authorize_ctx_at(
@@ -612,9 +706,7 @@ mod tests {
                 op: Some(TargetOp::BatchGetItem),
                 body: Some(&body),
                 executor: Some(&executor),
-                source_ip: None,
-                secure_transport: None,
-                request_id: None,
+                ..Default::default()
             };
             verifier
                 .verify_and_authorize_ctx_at(

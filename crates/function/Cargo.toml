@@ -13,6 +13,7 @@ transport = { path = "../transport" }
 async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
+jiff.workspace = true
 flate2.workspace = true
 getrandom.workspace = true
 http.workspace = true
@@ -27,6 +28,8 @@ v8.workspace = true
 
 [dev-dependencies]
 contracts = { path = "../contracts", features = ["test-support"] }
+pki = { path = "../pki" }
+sqs = { path = "../sqs" }
 table = { path = "../table" }
 tempfile.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }

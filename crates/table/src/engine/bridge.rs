@@ -6,6 +6,7 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WriteOpKind {
     CreateTable,
+    UpdateTableSchema,
     DeleteTable,
     MigrateTable,
     PutItem,
@@ -18,11 +19,13 @@ pub enum WriteOpKind {
     AbortTransact,
     TtlReap,
     VectorCompact,
+    VectorDirectoryMigration,
     CdcAck,
     GsiApply,
     SplitImport,
     SplitSeal,
     BranchTimestamp,
+    BranchHistoryIndex,
     AutoRagMeta,
 }
 

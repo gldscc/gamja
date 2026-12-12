@@ -3,6 +3,7 @@
 
 use super::session::ConnState;
 use bytes::Bytes;
+use gateway_kit::plane::PlanePermit;
 use kvstore::{PubSubScope, RespValue, RespVersion, SubscriberHandle};
 
 pub(super) async fn handle_auth(conn: &mut ConnState, args: &[Bytes]) {
@@ -224,16 +225,42 @@ pub(super) async fn handle_unsubscribe(conn: &mut ConnState, args: &[Bytes], is_
     conn.defer_behind_queued(res.unwrap_or_else(|err| vec![err]));
 }
 
-pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes]) {
+pub(super) async fn handle_publish(conn: &mut ConnState, args: &[Bytes], permit: PlanePermit) {
     if args.len() != 2 {
         conn.push_frame(&RespValue::error(
             "ERR wrong number of arguments for 'PUBLISH' command",
         ));
         return;
     }
+    // The broker stamps the row and delivers locally during preparation.
+    // Reserve worker capacity first so the write cannot queue behind engine work.
+    let Some(worker) = conn.server.executors.try_reserve_data_worker() else {
+        conn.push_frame(&RespValue::error("TRYAGAIN pubsub fanout workers are busy"));
+        return;
+    };
     let scope = PubSubScope::new(&conn.session.namespace, &conn.session.cluster);
-    match conn.server.pubsub.publish(&scope, &args[0], &args[1]).await {
-        Ok(delivered) => conn.push_frame(&RespValue::integer(delivered)),
-        Err(err) => conn.push_frame(&err),
-    }
+    let persist = match conn
+        .server
+        .pubsub
+        .prepare_publish(&scope, &args[0], &args[1])
+        .await
+    {
+        Ok(persist) => persist,
+        Err(err) => {
+            drop(worker);
+            conn.push_frame(&err);
+            return;
+        }
+    };
+    let reply = match worker
+        .run(move || {
+            let _permit = permit;
+            persist()
+        })
+        .await
+    {
+        Ok(result) => result.map_or_else(|err| err, RespValue::integer),
+        Err(_) => RespValue::error("ERR pubsub fanout worker failed"),
+    };
+    conn.push_frame(&reply);
 }

@@ -1,7 +1,9 @@
 //! Timing-wheel event handlers (`CellRefill`, `DelayPromote`, `VisibilityExpire`).
 
 use super::{
-    ExpiredDlqCandidate, MsgState, NUM_CELLS, QueueRuntime, enqueue_ready_in_shard,
+    ExpiredDlqCandidate, MsgState, NUM_CELLS, QueueRuntime,
+    codec::MoveClaim,
+    enqueue_ready_in_shard,
     wheel::{TimerEntry, TimerKind},
 };
 use crate::catalog::QueueRecord;
@@ -121,7 +123,7 @@ impl QueueRuntime {
         cell_idx: usize,
     ) -> SqsResult<Option<ExpiredDlqCandidate>> {
         let _op_guard = self.msg_ops.lock(cell_idx, entry.seq);
-        {
+        let is_move_claim = {
             let shard = self.cells[cell_idx].lock();
             let Some(idx) = shard.msgs.get(&entry.seq) else {
                 return Ok(None);
@@ -132,7 +134,8 @@ impl QueueRuntime {
             {
                 return Ok(None);
             }
-        }
+            idx.move_claim != MoveClaim::None
+        };
         let Some((stored, raw)) =
             self.durable
                 .get_message_raw(&self.qhash, entry.cell, entry.seq)?
@@ -140,7 +143,8 @@ impl QueueRuntime {
             self.forget_deleted(queue, cell_idx, entry.seq, entry.receipt_gen);
             return Ok(None);
         };
-        if let Some(ref rp) = queue.parsed_redrive_policy()
+        if !is_move_claim
+            && let Some(ref rp) = queue.parsed_redrive_policy()
             && stored.receive_count >= rp.max_receive_count
         {
             let mut shard = self.cells[cell_idx].lock();
@@ -169,6 +173,7 @@ impl QueueRuntime {
         }
 
         let mut shard = self.cells[cell_idx].lock();
+        let non_inflight = shard.non_inflight_count();
         let Some(idx) = shard.msgs.get_mut(&entry.seq) else {
             return Ok(None);
         };
@@ -178,9 +183,13 @@ impl QueueRuntime {
         {
             return Ok(None);
         }
-        idx.state = MsgState::Ready;
+        let prev_claim = std::mem::replace(&mut idx.move_claim, MoveClaim::None);
+        let spill = prev_claim != MoveClaim::None && non_inflight >= self.max_resident_per_cell;
         idx.visibility_timer_id = None;
         idx.receipt_gen = idx.receipt_gen.saturating_add(1);
+        if !spill {
+            idx.state = MsgState::Ready;
+        }
         let group_clone = idx.group_id.clone();
         if queue.fifo
             && let Some(ref g) = group_clone
@@ -188,10 +197,18 @@ impl QueueRuntime {
         {
             lane.inflight_count = lane.inflight_count.saturating_sub(1);
         }
-        enqueue_ready_in_shard(&mut shard, queue.fifo, entry.seq, group_clone.as_deref());
+        if spill {
+            shard.msgs.remove(&entry.seq);
+            shard.record_spill(entry.seq);
+        } else {
+            enqueue_ready_in_shard(&mut shard, queue.fifo, entry.seq, group_clone.as_deref());
+        }
         drop(shard);
         self.inflight_count.fetch_sub(1, Ordering::Relaxed);
         self.ready_count.fetch_add(1, Ordering::Relaxed);
+        if prev_claim != MoveClaim::None {
+            self.finish_move_claims(1);
+        }
         self.waiters.notify_waiters();
         Ok(None)
     }

@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 
 use super::super::{SpfreshConfig, VectorRecordId};
 use super::{PostingList, PostingListAppendScratch};
-use crate::{DistanceMetric, QuantizerKind, RawEncoding};
+use crate::{DistanceMetric, Error, QuantizerKind, RawEncoding};
 
 const QUANTIZERS: [QuantizerKind; 4] = [
     QuantizerKind::RaBitQ4,
@@ -97,6 +97,53 @@ fn assert_aligned(list: &PostingList, expected: &HashMap<u64, (u64, u64, Vec<f32
         (&dec.record_ids, &dec.rabitq1_codes, &dec.raw_vecs),
         (&list.record_ids, &list.rabitq1_codes, &list.raw_vecs)
     );
+}
+
+#[test]
+fn raw_slice_decoding_preserves_bits_and_rejects_mismatched_lengths() -> crate::Result<()> {
+    let values = [-0.0, 1.000_244_1, f32::from_bits(0x3380_0000)];
+    for (encoding, expected) in [
+        (RawEncoding::Float32, values),
+        (RawEncoding::Float16, [-0.0, 1.0, values[2]]),
+    ] {
+        let mut cfg = SpfreshConfig::new(values.len(), DistanceMetric::L2, QuantizerKind::Float32);
+        cfg.raw_encoding = encoding;
+        let mut list = PostingList::new(&cfg, 1, 1, vec![0.0; values.len()]);
+        list.append_vector(10, 1, 0, &[2.0; 3])?;
+        list.append_vector(11, 1, 0, &values)?;
+
+        let mut out = [0.0; 3];
+        let stride = encoding.bytes_per_vec(values.len());
+        let raw = &list.raw_vecs[stride..];
+        encoding.decode_slice_to_f32(raw, &mut out)?;
+        assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+        list.extract_raw_f32(1, &mut out)?;
+        assert_eq!(out.map(f32::to_bits), expected.map(f32::to_bits));
+
+        encoding.decode_slice_to_f32(&[], &mut [])?;
+        for bad in [&[][..], &raw[..stride - 1], &list.raw_vecs[stride - 1..]] {
+            out.fill(-99.0);
+            assert!(matches!(
+                encoding.decode_slice_to_f32(bad, &mut out),
+                Err(Error::Corruption(_))
+            ));
+            assert_eq!(out, [-99.0; 3]);
+        }
+        let mut short_out = [-99.0; 2];
+        assert!(matches!(
+            encoding.decode_slice_to_f32(raw, &mut short_out),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(short_out, [-99.0; 2]);
+
+        list.raw_vecs.pop();
+        assert!(matches!(
+            list.extract_raw_f32(1, &mut out),
+            Err(Error::Corruption(_))
+        ));
+        assert_eq!(out, [-99.0; 3]);
+    }
+    Ok(())
 }
 
 #[test]
@@ -220,4 +267,132 @@ fn append_vector_with_scratch_matches_append_vector_byte_for_byte() {
         );
         assert_eq!(slist.len(), prev);
     }
+}
+
+#[test]
+fn estimated_heap_bytes_accounts_for_every_owned_buffer_and_nested_fastscan_blocks() {
+    use crate::fastscan::FastScanBlock32;
+    use std::mem::{size_of, size_of_val};
+
+    fn independent_heap_bytes(list: &PostingList) -> usize {
+        let fastscan_inner: usize = list
+            .packed_fastscan
+            .iter()
+            .map(|b| size_of_val(b.as_blocks()))
+            .sum();
+        size_of::<PostingList>()
+            + list.centroid.capacity() * size_of::<f32>()
+            + list.record_ids.capacity() * size_of::<VectorRecordId>()
+            + list.slot_meta.record_versions.capacity() * size_of::<u64>()
+            + list.slot_meta.pk_hashes.capacity() * size_of::<u64>()
+            + list.packed_fastscan.capacity() * size_of::<FastScanBlock32>()
+            + fastscan_inner
+            + list.rabitq4_metas.capacity()
+            + list.rabitq1_codes.capacity()
+            + list.std_codes.capacity()
+            + list.std_metas.capacity()
+            + list.raw_vecs.capacity()
+    }
+
+    // 1. RaBitQ4 fixture matching #1517: 128 records at padded_dim = 1024.
+    let (mut rabitq, _) = build(1024, QuantizerKind::RaBitQ4, RawEncoding::Float32, 128);
+    assert_eq!(rabitq.packed_fastscan.len(), 4);
+    let fastscan_inner: usize = rabitq
+        .packed_fastscan
+        .iter()
+        .map(|b| FastScanBlock32::block_bytes(b.padded_dim()))
+        .sum();
+    assert_eq!(fastscan_inner, 4 * 16_384);
+    assert_eq!(rabitq.rabitq1_codes.len(), 16_384);
+    assert_eq!(
+        rabitq.estimated_heap_bytes(),
+        independent_heap_bytes(&rabitq)
+    );
+
+    // 2. Reserving spare capacity on every owned column increases the estimate by the exact delta.
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.centroid.capacity();
+    rabitq.centroid.reserve_exact(64);
+    let delta = (rabitq.centroid.capacity() - old_cap) * size_of::<f32>();
+    assert!(delta > 0);
+    assert_eq!(rabitq.estimated_heap_bytes(), before + delta);
+
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.record_ids.capacity();
+    rabitq.record_ids.reserve_exact(32);
+    let delta = (rabitq.record_ids.capacity() - old_cap) * size_of::<VectorRecordId>();
+    assert_eq!(rabitq.estimated_heap_bytes(), before + delta);
+
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.slot_meta.record_versions.capacity();
+    rabitq.slot_meta.record_versions.reserve_exact(32);
+    let delta = (rabitq.slot_meta.record_versions.capacity() - old_cap) * size_of::<u64>();
+    assert_eq!(rabitq.estimated_heap_bytes(), before + delta);
+
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.slot_meta.pk_hashes.capacity();
+    rabitq.slot_meta.pk_hashes.reserve_exact(32);
+    let delta = (rabitq.slot_meta.pk_hashes.capacity() - old_cap) * size_of::<u64>();
+    assert_eq!(rabitq.estimated_heap_bytes(), before + delta);
+
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.packed_fastscan.capacity();
+    rabitq.packed_fastscan.reserve_exact(8);
+    let delta = (rabitq.packed_fastscan.capacity() - old_cap) * size_of::<FastScanBlock32>();
+    assert_eq!(rabitq.estimated_heap_bytes(), before + delta);
+
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.rabitq4_metas.capacity();
+    rabitq.rabitq4_metas.reserve_exact(128);
+    assert_eq!(
+        rabitq.estimated_heap_bytes(),
+        before + (rabitq.rabitq4_metas.capacity() - old_cap)
+    );
+
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.rabitq1_codes.capacity();
+    rabitq.rabitq1_codes.reserve_exact(256);
+    assert_eq!(
+        rabitq.estimated_heap_bytes(),
+        before + (rabitq.rabitq1_codes.capacity() - old_cap)
+    );
+
+    let before = rabitq.estimated_heap_bytes();
+    let old_cap = rabitq.raw_vecs.capacity();
+    rabitq.raw_vecs.reserve_exact(512);
+    assert_eq!(
+        rabitq.estimated_heap_bytes(),
+        before + (rabitq.raw_vecs.capacity() - old_cap)
+    );
+    assert_eq!(
+        rabitq.estimated_heap_bytes(),
+        independent_heap_bytes(&rabitq)
+    );
+
+    // 3. Standard quantizer fixture exercises std_codes and std_metas buffers.
+    let (mut std_list, _) = build(64, QuantizerKind::Int8Scalar, RawEncoding::Float16, 16);
+    assert!(std_list.packed_fastscan.is_empty());
+    assert!(!std_list.std_codes.is_empty());
+    assert!(!std_list.std_metas.is_empty());
+    assert_eq!(
+        std_list.estimated_heap_bytes(),
+        independent_heap_bytes(&std_list)
+    );
+
+    let before = std_list.estimated_heap_bytes();
+    let old_codes = std_list.std_codes.capacity();
+    let old_metas = std_list.std_metas.capacity();
+    std_list.std_codes.reserve_exact(64);
+    std_list.std_metas.reserve_exact(32);
+    assert_eq!(
+        std_list.estimated_heap_bytes(),
+        before
+            + (std_list.std_codes.capacity() - old_codes)
+            + (std_list.std_metas.capacity() - old_metas)
+    );
+
+    // 4. Empty list baseline.
+    let cfg = SpfreshConfig::new(8, DistanceMetric::L2, QuantizerKind::RaBitQ4);
+    let empty = PostingList::new(&cfg, 1, 0, vec![0.0; 8]);
+    assert_eq!(empty.estimated_heap_bytes(), independent_heap_bytes(&empty));
 }

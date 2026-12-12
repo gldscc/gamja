@@ -30,6 +30,8 @@ use std::{
 use tempfile::TempDir;
 use transport::TableSplitPort;
 
+mod page_budget;
+
 struct MultiDiskFixture {
     workers: crate::lifecycle::ApprovalWorkers,
     router: Arc<MicroStoreRouter>,
@@ -167,6 +169,8 @@ fn user_schema(id: TableId, name: &str) -> TableSchema {
         },
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 
@@ -182,6 +186,173 @@ fn key(pk: &str) -> TableKey {
         pk: KeyScalar::String(pk.into()),
         sk: None,
     }
+}
+
+#[test]
+fn projected_cold_manifest_delete_updates_open_follower_through_promotion() -> Result<()> {
+    use ::table::{keys::table_prefix, workers::SpfreshMaintainer};
+    use contracts::replication::{AuthorityTerm, ReplicaGroupId, ReplicaId};
+    use replication::{QuorumConfig, QuorumCoordinator, QuorumPeer, ReplicaApplier};
+    use std::time::Duration;
+
+    let primary = MultiDiskFixture::open(4)?;
+    let follower = MultiDiskFixture::open(4)?;
+    let dir = TempDir::new()?;
+    let fabric = Arc::new(replication::slab::SlabFabric::open_embedded_image(
+        dir.path().join("cold-slabs.img"),
+        volume::block_container::MIN_CONTAINER_CAPACITY,
+        None,
+    )?);
+    let group = ReplicaGroupId([42; 16]);
+    let primary_id = ReplicaId([1; 16]);
+    let follower_id = ReplicaId([2; 16]);
+    let make_replica = |fixture: &MultiDiskFixture, tag: &str, id| -> Result<_> {
+        fixture.router.install_shard_replication_router();
+        let shard = fixture.router.primary_shard();
+        Ok(Arc::new(ReplicaApplier::new(
+            group,
+            id,
+            shard.runtime().clone(),
+            Arc::new(shard.repl_state()),
+            Arc::new(shard.open_catchup_log(dir.path().join(tag), 1 << 20)?),
+        )?))
+    };
+    let p_applier = make_replica(&primary, "primary-log", primary_id)?;
+    let f_applier = make_replica(&follower, "follower-log", follower_id)?;
+    follower.router.set_all_follower_mode();
+    let term = AuthorityTerm(1);
+    let coordinator = QuorumCoordinator::new(
+        QuorumConfig::new(group, primary_id, term),
+        vec![QuorumPeer {
+            replica: follower_id,
+            node: "follower".into(),
+            client: f_applier.clone(),
+        }],
+        Arc::clone(p_applier.repl_state()),
+        p_applier.replicated_log().clone(),
+    )?;
+    p_applier.attach_coordinator(&coordinator);
+    primary.router.attach_quorum_all(&coordinator)?;
+
+    let table_a = primary.find_table_id_for_shard(1, 100);
+    let table_b = primary.find_table_id_for_shard(1, 200);
+    let open_tables = |fixture: &MultiDiskFixture| {
+        MicroStoreTableRouter::new(
+            Arc::clone(&fixture.router),
+            TableRuntimeConfig::default(),
+            fabric.clone(),
+            None,
+        )
+    };
+    let primary_tables = open_tables(&primary);
+    let p_view = primary_tables.engine_for_table(table_a)?;
+    let index = "vec-idx";
+    let seed_index = |engine: &TableEngine, tid, name: &str| {
+        let mut schema = user_schema(tid, name);
+        schema.vector_indexes.push(VectorIndexSpec {
+            name: index.into(),
+            vector_attr: "embedding".into(),
+            dimension: 8,
+            metric: DistanceMetric::L2,
+            quantization: QuantizationKind::Float32,
+            nlist: 4,
+        });
+        engine.create_table(&schema)?;
+        for i in 0..8 {
+            let mut embedding = vec![0.0; 8];
+            embedding[i] = 1.0;
+            engine.put_item(&PutItemReq {
+                table_id: tid,
+                item: BTreeMap::from([
+                    ("pk".into(), AttributeValue::S(format!("row-{i}"))),
+                    ("embedding".into(), AttributeValue::V(embedding)),
+                ]),
+                condition: None,
+                return_values: ReturnValues::None,
+            })?;
+        }
+        SpfreshMaintainer::new(engine).maintain_once(tid, index)?;
+        engine.seal_cold_vector_lists(tid, index, None)
+    };
+    let a = seed_index(p_view.engine(), table_a, "cold-index-a")?;
+    assert!(a.segment_bytes > 0);
+    f_applier
+        .replicated_log()
+        .commit_through(coordinator.committed_order())?;
+
+    // Exhaust follower read views before opening the shard engine so initial accounting hits
+    // transient ResourceExhausted, then verify it reconciles once read pressure clears.
+    let follower_tables = open_tables(&follower);
+    let f_shard = follower.router.shard_by_id(1).expect("routed table shard");
+    let exhaust_read_views = |store: &volume::Store| {
+        let mut held = Vec::new();
+        while let Ok(snap) = store.snapshot() {
+            held.push(snap);
+        }
+        assert!(matches!(store.snapshot(), Err(Error::ResourceExhausted(_))));
+        held
+    };
+    let held = exhaust_read_views(&f_shard.raw_store());
+    let f_view = follower_tables.resolve_shard_engine(&f_shard)?;
+    let gauge = || f_view.engine().vector_perf_metrics().cold_lrc_segment_bytes;
+    assert_eq!(
+        gauge(),
+        0,
+        "initial reload is deferred while read views are exhausted"
+    );
+    drop(held);
+    assert_eq!(
+        gauge(),
+        a.segment_bytes,
+        "deferred initial reload must recover once read pressure clears"
+    );
+
+    // Exhaust read views again while projecting the delete: committed deletes must update
+    // the gauge immediately without acquiring a Store read view.
+    let held = exhaust_read_views(&f_shard.raw_store());
+    p_view.delete_table(table_a)?;
+    f_applier
+        .replicated_log()
+        .commit_through(coordinator.committed_order())?;
+    assert_eq!(
+        gauge(),
+        0,
+        "committed delete must update the open follower without acquiring a read view"
+    );
+    drop(held);
+    let prefix = table_prefix(table_a)?;
+    for shard in [primary.router.shard_by_id(1).unwrap(), f_shard] {
+        assert!(
+            shard
+                .raw_store()
+                .snapshot()?
+                .scan_prefix(&prefix, None, 1)?
+                .entries
+                .is_empty()
+        );
+    }
+    assert_eq!(fabric.cas_index().live_bytes(), 0);
+    assert_eq!(gauge(), 0, "the already-open follower must forget A");
+
+    let (_, final_order) = coordinator.planned_step_down(term, Duration::from_secs(5))?;
+    primary.router.demote_all_shards_to_follower();
+    coordinator.shutdown();
+    let term = AuthorityTerm(2);
+    f_applier.promote_to_term(term, final_order)?;
+    let next = f_applier.assume_leadership(
+        QuorumConfig::new(group, follower_id, term),
+        vec![QuorumPeer {
+            replica: primary_id,
+            node: "old-primary".into(),
+            client: p_applier,
+        }],
+    )?;
+    follower.router.replace_quorum_all(&next);
+    let b = seed_index(f_view.engine(), table_b, "cold-index-b")?;
+    assert!(b.segment_bytes > 0);
+    assert_eq!(gauge(), b.segment_bytes, "only B survives promotion");
+    next.shutdown();
+    Ok(())
 }
 
 #[test]
@@ -1163,7 +1334,7 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         }
     }
 
-    let fx = MultiDiskFixture::open(3)?;
+    let fx = MultiDiskFixture::open(4)?;
     let cfg: crate::AgentConfig = toml::from_str("devices = []").unwrap();
     let catalog = Catalog::open(
         Arc::clone(&fx.owner),
@@ -1216,7 +1387,16 @@ fn multidisk_autorag_and_telemetry_aggregate_across_all_shards() -> Result<()> {
         policy: p1.into_policy(1_700_000_000_000)?,
     })?;
 
-    // ListPolicies fans out across shard[0] and shard[1].
+    // Both ensured targets are visible through the same lookup the indexer uses.
+    for (name, expected_id) in [("rag_t0", tid0), ("rag_t1", tid1)] {
+        assert_eq!(
+            table_router
+                .get_table_schema_by_name(&TableName::parse(name)?)?
+                .id,
+            expected_id
+        );
+    }
+
     let listed = match rag_rpc.handle(AutoRagRpcReq::ListPolicies)? {
         AutoRagRpcResp::Policies(p) => p,
         other => panic!("unexpected autorag resp: {other:?}"),

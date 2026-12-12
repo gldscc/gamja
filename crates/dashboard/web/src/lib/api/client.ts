@@ -1,11 +1,49 @@
 export class ApiError extends Error {
   readonly status: number;
+  readonly code?: string;
+  readonly requestId?: string;
 
-  constructor(status: number, message?: string) {
+  constructor(status: number, message?: string, code?: string, requestId?: string) {
     super(message || `Request failed (${status})`);
     this.name = 'ApiError';
     this.status = status;
+    this.code = code;
+    this.requestId = requestId;
   }
+}
+
+async function buildApiError(response: Response): Promise<ApiError> {
+  let message: string | undefined;
+  let code: string | undefined;
+  let requestId: string | undefined = response.headers?.get?.('x-amzn-requestid') ?? undefined;
+  const ct = response.headers?.get?.('content-type') ?? '';
+  if (ct.includes('application/json') && typeof response.json === 'function') {
+    try {
+      const payload = (await response.json()) as {
+        error?: unknown;
+        message?: unknown;
+        code?: unknown;
+        request_id?: unknown;
+        RequestId?: unknown;
+      };
+      if (typeof payload?.error === 'string' && payload.error.trim()) {
+        message = payload.error;
+      } else if (typeof payload?.message === 'string' && payload.message.trim()) {
+        message = payload.message;
+      }
+      if (typeof payload?.code === 'string' && payload.code.trim()) {
+        code = payload.code;
+      }
+      if (typeof payload?.request_id === 'string' && payload.request_id.trim()) {
+        requestId = payload.request_id;
+      } else if (typeof payload?.RequestId === 'string' && payload.RequestId.trim()) {
+        requestId = payload.RequestId;
+      }
+    } catch {
+      // Non-JSON or unreadable error body falls back to the HTTP status message.
+    }
+  }
+  return new ApiError(response.status, message, code, requestId);
 }
 
 /** A local request deadline, not an HTTP status or intentional cancellation. */
@@ -78,7 +116,7 @@ export async function request<T = unknown>(
       cache: 'no-store',
       signal: controller.signal,
     });
-    if (!response.ok) throw new ApiError(response.status);
+    if (!response.ok) throw await buildApiError(response);
     if (response.status === 204) return null as T;
     if (responseType === 'text') return (await response.text()) as T;
     return (await response.json()) as T;

@@ -103,6 +103,17 @@ fn unused() -> DynamoError {
 }
 
 impl TableControlPlane for BranchBackend {
+    fn region(&self) -> &str {
+        "us-east-1"
+    }
+    fn update_table_schema(
+        &self,
+        _: &str,
+        _: &contracts::table::TableSchemaUpdate,
+    ) -> Result<DescribeTableReply, DynamoError> {
+        Err(DynamoError::validation("unexpected test schema update"))
+    }
+
     fn create_table(&self, _: &CreateTableRequest) -> Result<CreateTableReply, DynamoError> {
         Err(unused())
     }
@@ -117,6 +128,17 @@ impl TableControlPlane for BranchBackend {
     }
 }
 impl TableBranchPort for BranchBackend {
+    fn describe_table_branch(
+        &self,
+        table_name: &str,
+        _: &TableBranchContext,
+    ) -> Result<Arc<TableSchema>, DynamoError> {
+        if table_name != "items" {
+            return Err(DynamoError::not_found(table_name));
+        }
+        Ok(Arc::new(branch_schema()))
+    }
+
     fn put_item_branch(
         &self,
         r: &PutItemReq,
@@ -407,11 +429,16 @@ fn branch_context_validation_and_mapper_vector_isolation() {
         ),
         (1, 1)
     );
+    let plane = gateway_kit::PlaneIsolation::new(
+        gateway_kit::PlaneIsolationLimits::default_for_max_active(16),
+    )
+    .unwrap();
     let _app = GatewayApp::new(
         Arc::clone(&b) as _,
         Arc::clone(&b) as _,
         b,
         adm,
+        plane,
         make_verifier(false, None),
         GatewayLimits::new(1 << 20, Duration::from_secs(5)),
     );

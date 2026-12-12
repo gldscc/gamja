@@ -72,6 +72,8 @@ fn schema(id: TableId, name: &str) -> TableSchema {
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     }
 }
 fn item(pk: &str, sk: &str, val: &str) -> Item {
@@ -332,10 +334,8 @@ impl StreamConsumerPort for MockTable {
                 new_image: Some(item("pk-1", "sk-1", "v1")),
             }],
             high_watermark: r.after_sequence + 1,
+            stream_generations: vec![],
         })
-    }
-    fn ack_cdc(&self, _: &AckCdcReq) -> Result<()> {
-        Ok(())
     }
 }
 impl PartitionDirectoryPort for MockTable {
@@ -639,11 +639,7 @@ fn table_binary_rpc_rbac_memory_reserve_and_metrics() -> Result<()> {
         .len(),
         1
     );
-    gw.ack_cdc(&AckCdcReq {
-        table_id: tid,
-        partition_id: PartitionId(1),
-        up_to_sequence: 1,
-    })?;
+
     assert_eq!(
         (
             gw.get_table_schema(tid)?.name.as_str(),

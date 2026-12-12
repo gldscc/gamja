@@ -7,11 +7,13 @@ mod cleanup;
 mod code;
 mod esm;
 mod event_invoke_config;
+mod invocations;
 mod legacy_guard;
 mod metadata;
 mod policy;
 mod rows;
 mod sqs_queue;
+mod sqs_redrive;
 
 pub use code::ObjectCodeBundleStore;
 pub use legacy_guard::verify_no_legacy_lambda_tables;

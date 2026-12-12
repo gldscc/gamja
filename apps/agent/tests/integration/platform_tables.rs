@@ -154,6 +154,8 @@ fn direct_agent_ensure_idempotency_three_layer_isolation_and_16mib_slab_spill() 
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     })?;
 
     // Layer 2: `/v1/table/op` (P1) unconditionally rejects `_gamja.*` with Error::Unauthorized.
@@ -344,6 +346,8 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     })?;
 
     let plat_tid = TableId(701);
@@ -370,6 +374,8 @@ fn guardrail_b_noisy_neighbor_budget_and_credit_saturation_never_starves_platfor
         throughput: ProvisionedThroughput::default(),
         created_at_ms: 1_700_000_000_000,
         incarnation: 0,
+        stream_specification: None,
+        schema_version: 0,
     })?;
 
     let now = now_secs();

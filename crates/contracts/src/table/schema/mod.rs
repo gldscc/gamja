@@ -4,6 +4,7 @@ mod identifiers;
 mod indexes;
 mod keys;
 mod platform;
+mod stream;
 mod table_def;
 mod table_spec;
 
@@ -28,5 +29,12 @@ pub use platform::{
     EnsuredPlatformTable, MAX_ENSURE_PLATFORM_TABLES, PLATFORM_TABLE_PREFIX, PlatformService,
     TableOwnership, is_platform_table_name, platform_table_arn, validate_platform_table_name,
 };
-pub use table_def::{ProvisionedThroughput, TableSchema, TtlSpec, allocate_table_incarnation};
+pub use stream::{
+    MAX_STREAM_GENERATIONS, StreamGeneration, StreamSpecification, StreamViewType,
+    TableSchemaUpdate, format_stream_label,
+};
+pub use table_def::{
+    MAX_GENERATION_FINGERPRINT_BYTES, ProvisionedThroughput, TABLE_GENERATION_MAGIC,
+    TableGeneration, TableSchema, TtlSpec, allocate_table_incarnation,
+};
 pub use table_spec::TableSpec;

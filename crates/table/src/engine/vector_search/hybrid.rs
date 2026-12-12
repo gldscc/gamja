@@ -1,5 +1,5 @@
 use super::{
-    SpfreshScanResult, SpfreshScanSpec,
+    MainDenseCandidates, SpfreshScanResult, SpfreshScanSpec,
     delta::{DeltaQuerySpec, DeltaScanOutput, cmp_table_key, scan_hot_vec_delta},
     rerank::{RerankCollectCtx, collect_hits, resolve_spfresh_key},
 };
@@ -35,16 +35,20 @@ struct DenseSourceScan {
 }
 
 impl TableEngine {
-    pub(crate) fn search_dense_for_hybrid(
+    pub(crate) fn search_dense_for_hybrid_with_counts(
         &self,
         snap: &Snapshot,
         req: DenseHybridQuery<'_>,
-    ) -> Result<Vec<(f32, TableKey)>> {
+    ) -> Result<MainDenseCandidates> {
         let table_id = req.table_id;
-        let top_k = req.top_k;
         let scan = self.scan_dense_sources(snap, req)?;
+        let delta_returned = scan.delta_candidates.len();
         let mut candidates = scan.delta_candidates;
+        let mut probed_lists = 0usize;
+        let mut spfresh_returned = 0usize;
         if let Some(spfresh) = scan.spfresh_scan {
+            probed_lists = spfresh.probed;
+            spfresh_returned = spfresh.hits.len();
             collect_hits(
                 RerankCollectCtx {
                     snap,
@@ -58,8 +62,23 @@ impl TableEngine {
             )?;
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| cmp_table_key(&a.1, &b.1)));
-        candidates.truncate(top_k);
-        Ok(candidates)
+        Ok(MainDenseCandidates {
+            candidates,
+            probed_lists,
+            delta_returned,
+            spfresh_returned,
+        })
+    }
+
+    pub(crate) fn search_dense_for_hybrid(
+        &self,
+        snap: &Snapshot,
+        req: DenseHybridQuery<'_>,
+    ) -> Result<Vec<(f32, TableKey)>> {
+        let top_k = req.top_k;
+        let mut res = self.search_dense_for_hybrid_with_counts(snap, req)?;
+        res.candidates.truncate(top_k);
+        Ok(res.candidates)
     }
 
     pub(crate) fn search_dense_doc_ids_for_hybrid(
@@ -132,6 +151,10 @@ impl TableEngine {
         let metric = req.vidx.metric;
         let delta_tracker = self.vec_delta_tracker(req.table_id, vidx_id);
         let observed_delta_state = delta_tracker.snapshot_state();
+        let check_visibility = self
+            .get_table_schema_from_snap(snap, req.table_id)?
+            .ttl
+            .is_some();
         let mut delta_shadowed: HashSet<TableKey> = HashSet::new();
         let mut delta_candidates: Vec<(f32, TableKey)> = Vec::with_capacity(req.top_k);
         scan_hot_vec_delta(
@@ -147,6 +170,7 @@ impl TableEngine {
                 cap: req.top_k,
                 target_pk: None,
                 bitset: req.bitset.as_deref(),
+                check_visibility,
             },
             DeltaScanOutput {
                 shadowed: &mut delta_shadowed,
@@ -165,6 +189,7 @@ impl TableEngine {
                 filter_multiplier: 1,
                 target_pk: None,
                 bitset: req.bitset,
+                check_visibility,
             },
             &delta_shadowed,
         )?;

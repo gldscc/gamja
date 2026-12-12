@@ -5,7 +5,7 @@ use auth::{
     sts::assume::AssumedRoleCredentials,
 };
 use bytes::Bytes;
-use contracts::test_support::MemTable;
+use contracts::{authz::LAMBDA_SERVICE_PRINCIPAL, test_support::MemTable};
 use function::{
     FunctionResult,
     aws::types::{LogType, SupportedRuntime},
@@ -25,9 +25,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::sync::Notify;
-use transport::id_vault_rpc::{
-    AssumeRoleAsServiceRequest, LAMBDA_SERVICE_PRINCIPAL, ServiceStsCredentials,
-};
+use transport::id_vault_rpc::{AssumeRoleAsServiceRequest, ServiceStsCredentials};
 
 pub const GOOD_ROLE: &str = "arn:gamja:iam::root:role/lambda-exec";
 pub const DENIED_ROLE: &str = "arn:gamja:iam::root:role/ec2-exec";

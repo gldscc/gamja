@@ -1,18 +1,21 @@
-//! id-vault side of the internal cluster-mTLS STS peer RPCs (`transport::id_vault_rpc`).
+//! id-vault composition of the internal cluster-mTLS peer RPCs (`transport::id_vault_rpc`).
 //!
 //! Minting and revocation delegate to the same `auth::Authority` STS code path as the public
 //! AWS STS engine, so service sessions keep one `_gamja.auth.sessions` record layout.
 
-use crate::{audit::AuditInput, sts::StsService};
+use crate::{IdVaultService, audit::AuditInput};
 use contracts::iam_actions::sts as sts_act;
+use gateway_kit::runtime::{spawn_blocking_mutation, spawn_blocking_read};
 use model::Result;
 use pki::PeerPrincipal;
+use std::sync::Arc;
 use transport::id_vault_rpc::{
-    AssumeRoleAsServiceRequest, IdVaultRpcHandler, PATH_STS_REVOKE_CREDENTIAL,
-    RevokeStsCredentialRequest, ServiceStsCredentials, service_principal,
+    AssumeRoleAsServiceRequest, IdVaultRpcHandler, ImportAutoRagSecretRequest,
+    ImportedAutoRagSecret, PATH_STS_REVOKE_CREDENTIAL, ResolveServiceSecretRequest,
+    ResolvedServiceSecret, RevokeStsCredentialRequest, ServiceStsCredentials, service_principal,
 };
 
-impl IdVaultRpcHandler for StsService {
+impl IdVaultRpcHandler for IdVaultService {
     async fn assume_role_as_service(
         &self,
         caller: &PeerPrincipal,
@@ -59,6 +62,32 @@ impl IdVaultRpcHandler for StsService {
             outcome: "ok",
         })?;
         Ok(())
+    }
+
+    async fn resolve_service_secret(
+        &self,
+        caller: &PeerPrincipal,
+        request: ResolveServiceSecretRequest,
+    ) -> Result<ResolvedServiceSecret> {
+        let principal = service_principal(caller.role).ok_or(model::Error::Unauthorized)?;
+        let secrets = Arc::clone(&self.secrets);
+        spawn_blocking_read("resolve Auto-RAG secret", move || {
+            secrets.resolve_service_secret(request, principal)
+        })
+        .await
+    }
+
+    async fn import_auto_rag_secret(
+        &self,
+        caller: &PeerPrincipal,
+        request: ImportAutoRagSecretRequest,
+    ) -> Result<ImportedAutoRagSecret> {
+        let secrets = Arc::clone(&self.secrets);
+        let actor = peer_actor(caller);
+        spawn_blocking_mutation("import Auto-RAG secret", move || {
+            secrets.import_auto_rag_secret(request, &actor)
+        })
+        .await
     }
 }
 

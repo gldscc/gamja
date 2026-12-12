@@ -48,6 +48,24 @@ pub type PostingListId = u32;
 /// Stable logical identifier of a vector record within an SPFresh index.
 pub type VectorRecordId = u64;
 
+/// Configured centroid target or a target computed from the current seeding batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NlistTarget {
+    Configured(u16),
+    Unconfigured,
+}
+
+impl NlistTarget {
+    fn for_seeding(self, rows: usize, max_list_size: usize) -> usize {
+        match self {
+            Self::Configured(nlist) => usize::from(nlist),
+            Self::Unconfigured => {
+                (rows / max_list_size).clamp(1, usize::from(contracts::table::MAX_VECTOR_NLIST))
+            }
+        }
+    }
+}
+
 /// Configuration for an SPFresh online LIRE vector index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SpfreshConfig {
@@ -59,12 +77,15 @@ pub struct SpfreshConfig {
     pub quantizer_kind: QuantizerKind,
     pub raw_encoding: RawEncoding,
     pub rotation_seed: u64,
+    /// Target used to seed empty indexes, subject to training resource limits.
+    /// The live centroid count is the directory entry count.
+    pub nlist_target: NlistTarget,
 }
 
 impl SpfreshConfig {
     /// Creates an [`SpfreshConfig`] with SPFresh defaults (`max_list_size = 128`,
     /// `min_list_size = 16`, `k_neighbors = 8`, `raw_encoding = RawEncoding::Float32`,
-    /// `rotation_seed = FwhtRotator::default_seed()`).
+    /// `rotation_seed = FwhtRotator::default_seed()`, `nlist_target = Configured(1)`).
     pub fn new(dim: usize, metric: DistanceMetric, quantizer_kind: QuantizerKind) -> Self {
         Self {
             max_list_size: 128,
@@ -75,6 +96,7 @@ impl SpfreshConfig {
             quantizer_kind,
             raw_encoding: RawEncoding::Float32,
             rotation_seed: FwhtRotator::default_seed(),
+            nlist_target: NlistTarget::Configured(1),
         }
     }
 
@@ -98,6 +120,17 @@ impl SpfreshConfig {
         if self.k_neighbors > u32::MAX as usize {
             return Err(Error::InvalidArgument(
                 "k_neighbors exceeds u32::MAX".into(),
+            ));
+        }
+        if let NlistTarget::Configured(nlist) = self.nlist_target
+            && !(1..=contracts::table::MAX_VECTOR_NLIST).contains(&nlist)
+        {
+            return Err(Error::InvalidArgument(
+                format!(
+                    "configured nlist must be within 1..={}",
+                    contracts::table::MAX_VECTOR_NLIST
+                )
+                .into(),
             ));
         }
         Ok(())

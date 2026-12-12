@@ -12,6 +12,10 @@ pub mod store;
 pub mod types;
 
 #[cfg(test)]
+mod denial_tests;
+#[cfg(test)]
+mod deny_trace_tests;
+#[cfg(test)]
 mod passed_to_service_tests;
 #[cfg(test)]
 mod policy_lint_tests;
@@ -27,7 +31,12 @@ pub use bootstrap::{
 };
 pub use cache::{CachedEffectiveSet, EffectiveCacheKey, EffectiveSetCache};
 pub use contracts::authz::parse_json_or_yaml;
-pub use denial::{DenialEmitter, DenialEventSink};
+pub use denial::{
+    AccessDenialPage, AccessDenialStore, DEFAULT_DENIAL_PAGE_LIMIT,
+    DENIAL_PRINCIPAL_RATE_LIMIT_PER_SEC, DENIAL_QUEUE_CAPACITY, DenialEmitter, DenialEventSink,
+    DenialRecordSink, DenialStoragePort, DenialWriter, DenialWriterMetrics,
+    DenialWriterMetricsSnapshot, EnqueueOutcome, ListDenialsQuery, MAX_DENIAL_PAGE_LIMIT,
+};
 pub use http::ops::resolve_explain_principal;
 pub(crate) use http::ops::{build_session_principal, principal_claims};
 pub use service_invoke::{
@@ -40,10 +49,10 @@ pub use store::{
 pub use types::{
     ActorAuthority, AuthzConfig, AuthzRequest, BucketOwnerRecord, BucketOwnerState,
     CapabilityResult, DEFAULT_DENIAL_EVENT_TTL_SECS, DEFAULT_EFFECTIVE_CACHE_BYTES,
-    DEFAULT_SECURITY_MAX_STALENESS_SECS, DEFAULT_SESSION_SECS, ExplainResult, LazyResourceContext,
-    LazyTagLoader, MAX_ATTACHED_POLICIES, MAX_AUTHZ_RECORD_BYTES, MAX_CAPABILITIES_BATCH,
-    MAX_SESSION_SECS, MIN_SESSION_SECS, ManagedPolicyRecord, MutateReply, NamespaceCounts,
-    NamespaceRecord, PageResult, PolicyRef, ResolvedRoleBundle, ResourcePolicyRecord, RoleRecord,
+    DEFAULT_SECURITY_MAX_STALENESS_SECS, DEFAULT_SESSION_SECS, LazyResourceContext, LazyTagLoader,
+    MAX_ATTACHED_POLICIES, MAX_AUTHZ_RECORD_BYTES, MAX_CAPABILITIES_BATCH, MAX_SESSION_SECS,
+    MIN_SESSION_SECS, ManagedPolicyRecord, MutateReply, NamespaceCounts, NamespaceRecord,
+    PageResult, PolicyRef, ResolvedRoleBundle, ResourcePolicyRecord, RoleRecord,
     UpsertNamespaceInput, UpsertPolicyInput, UpsertResourcePolicyInput, UpsertRoleInput,
     is_shared_root_policy_name,
 };

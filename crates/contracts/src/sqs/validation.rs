@@ -14,6 +14,40 @@ pub const SYSTEM_QUEUE_PREFIX: &str = "_gamja.";
 pub const FUNCTION_SYSTEM_QUEUE_PREFIX: &str = "_gamja.function.";
 /// Internal SQS queue backing Function asynchronous (`InvocationType=Event`) invocations.
 pub const FUNCTION_ASYNC_QUEUE_NAME: &str = "_gamja.function.async";
+/// Internal SQS dead-letter queue prefix/name for Function failed events.
+pub const FUNCTION_DLQ_QUEUE_NAME: &str = "_gamja.function.dlq";
+
+/// Canonical per-account internal Function DLQ name (`_gamja.function.dlq.<namespace>`),
+/// guaranteed to stay within [`MAX_QUEUE_NAME_LEN`] and pass [`validate_queue_name`].
+pub fn function_account_dlq_queue_name(namespace: &str) -> String {
+    let trimmed = namespace.trim();
+    let norm = if trimmed.is_empty() {
+        "root"
+    } else {
+        normalize_account_to_namespace(trimmed)
+    };
+    let valid_seg = !norm.is_empty()
+        && norm
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if valid_seg && FUNCTION_DLQ_QUEUE_NAME.len() + 1 + norm.len() <= MAX_QUEUE_NAME_LEN {
+        format!("{FUNCTION_DLQ_QUEUE_NAME}.{norm}")
+    } else {
+        let digest = model::hex::encode(&model::crypto::sha256(norm.as_bytes())[..8]);
+        format!("{FUNCTION_DLQ_QUEUE_NAME}.h_{digest}")
+    }
+}
+
+/// Deterministic durable transfer deduplication ID for redriving `message_id` from a source queue
+/// (`source_url_or_pk`, normalized via [`parse_queue_url_parts`] when possible), ensuring retries
+/// after lost destination acknowledgments or failed source deletes commit at most one destination
+/// message across filtered redrives and `StartMessageMoveTask`.
+pub fn redrive_transfer_dedup_id(source_url_or_pk: &str, message_id: &str) -> String {
+    let source_key = parse_queue_url_parts(source_url_or_pk, "root")
+        .map(|(ns, name)| format!("{ns}/{name}"))
+        .unwrap_or_else(|_| source_url_or_pk.to_owned());
+    format!("redrive:{source_key}:{message_id}")
+}
 
 pub fn is_system_queue_name(name: &str) -> bool {
     name.starts_with(SYSTEM_QUEUE_PREFIX)
@@ -42,6 +76,8 @@ pub const DEFAULT_MAX_MESSAGE_SIZE: usize = 262_144;
 pub const EXTENDED_MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
 pub const MIN_RETENTION_SECS: u32 = 60;
 pub const MAX_RETENTION_SECS: u32 = 1_209_600;
+/// Durable send IDs remain valid for the maximum lifetime of a source message.
+pub const DURABLE_SEND_DEDUP_LIFETIME_MS: u64 = MAX_RETENTION_SECS as u64 * 1000;
 pub const DEFAULT_MESSAGE_RETENTION_SECS: u32 = 345_600;
 pub const MAX_WAIT_TIME_SECS: u32 = 20;
 pub const MAX_BATCH_ENTRIES: usize = 10;
@@ -217,7 +253,10 @@ pub fn platform_table_specs() -> EnsurePlatformTablesRequest {
 
 #[cfg(test)]
 mod arn_tests {
-    use super::{canonical_queue_arn, queue_aws_arn, queue_gamja_arn, wire_queue_arn};
+    use super::{
+        canonical_queue_arn, queue_aws_arn, queue_gamja_arn, redrive_transfer_dedup_id,
+        wire_queue_arn,
+    };
 
     #[test]
     fn queue_arn_helpers_store_gamja_render_aws_and_accept_every_spelling() {
@@ -263,5 +302,25 @@ mod arn_tests {
             assert!(canonical_queue_arn(bad).is_err(), "{bad}");
             assert!(wire_queue_arn(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn redrive_transfer_dedup_id_normalizes_url_and_pk_forms() {
+        let expected = "redrive:_gamja/_gamja.function.dlq.acct:msg-42";
+        assert_eq!(
+            redrive_transfer_dedup_id("_gamja/_gamja.function.dlq.acct", "msg-42"),
+            expected
+        );
+        assert_eq!(
+            redrive_transfer_dedup_id("/_gamja/_gamja.function.dlq.acct", "msg-42"),
+            expected
+        );
+        assert_eq!(
+            redrive_transfer_dedup_id(
+                "https://sqs.us-east-1.gamja.local/_gamja/_gamja.function.dlq.acct",
+                "msg-42"
+            ),
+            expected
+        );
     }
 }

@@ -15,7 +15,11 @@ cargo run --release -p bench -- /tmp/gamja-bench-storage \
   --iterations 100 --bytes 1048576 --groups 10 --range-bytes 4096 --seed 1 --json
 
 # 2) Vector and Hybrid Search benchmark
-cargo run --release -p bench -- /tmp/gamja-bench-vector --vector-bench --json
+cargo run --release -p bench --bin gamja-bench -- /tmp/gamja-bench-vector --vector-bench --json
+
+# Run only the changing-snapshot workload with retained history and 10,000 changed rows
+cargo run --release -p bench --bin gamja-bench -- /tmp/gamja-bench-vector-branch \
+  --vector-bench --filter branch --capacity-bytes 17179869184 --iterations 100 --seed 1 --json
 
 # 3) KV Hotpath & OverlayWal Group Commit benchmark
 cargo run --release -p bench -- /tmp/gamja-bench-kv --kv-bench --json

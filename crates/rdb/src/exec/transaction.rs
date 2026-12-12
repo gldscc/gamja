@@ -4,7 +4,7 @@ use super::{RdbEngine, empty_result};
 use crate::sql::Statement;
 use contracts::rdb::{
     RdbColumnMeta, RdbColumnType, RdbCommandTag, RdbError, RdbErrorCode, RdbQueryResult, RdbResult,
-    RdbRow, RdbSessionContext, RdbTxId, RdbValue,
+    RdbResultCap, RdbRow, RdbSessionContext, RdbTxId, RdbValue, apply_rdb_result_cap,
 };
 use std::{
     borrow::Cow,
@@ -231,6 +231,7 @@ impl RdbEngine {
         session: &RdbSessionContext,
         stmt: Statement,
         params: &[RdbValue],
+        result_cap: Option<RdbResultCap>,
     ) -> RdbResult<RdbQueryResult> {
         let write = !matches!(
             stmt,
@@ -243,7 +244,9 @@ impl RdbEngine {
                 }
         );
         let ctx = self.statement_session(session, write, !matches!(stmt, Statement::Show(_)))?;
-        let result = self.execute_with_deadline(&ctx, stmt, params).await;
+        let result = self
+            .execute_with_deadline(&ctx, stmt, params, result_cap)
+            .await;
         self.abort_on_timeout(session.tx_id, result)
     }
 
@@ -252,16 +255,17 @@ impl RdbEngine {
         session: &StatementSession<'_>,
         stmt: Statement,
         params: &[RdbValue],
+        result_cap: Option<RdbResultCap>,
     ) -> RdbResult<RdbQueryResult> {
         session.check_timeout()?;
         match stmt {
             Statement::Insert(ins) => self.exec_insert(session, ins, params).await,
             Statement::Update(upd) => self.exec_update(session, upd, params).await,
             Statement::Delete(del) => self.exec_delete(session, del, params).await,
-            Statement::Select(sel) => self.exec_select(session, *sel, params).await,
+            Statement::Select(sel) => self.exec_select(session, *sel, params, result_cap).await,
             Statement::Explain(inner) => {
                 let plan_line = self.explain_statement(session, &inner, params)?;
-                Ok(RdbQueryResult {
+                let mut res = RdbQueryResult {
                     columns: vec![RdbColumnMeta::simple(
                         "QUERY PLAN",
                         RdbColumnType::Text,
@@ -273,7 +277,12 @@ impl RdbEngine {
                     command_tag: RdbCommandTag::Explain,
                     rows_affected: 1,
                     tx_id: session.tx_id,
-                })
+                    truncated: false,
+                };
+                if let Some(cap) = result_cap {
+                    apply_rdb_result_cap(&mut res, cap)?;
+                }
+                Ok(res)
             }
             Statement::Show(name) => {
                 let val = match name.to_ascii_lowercase().as_str() {
@@ -291,7 +300,7 @@ impl RdbEngine {
                         .cloned()
                         .unwrap_or_else(|| "default".into()),
                 };
-                Ok(RdbQueryResult {
+                let mut res = RdbQueryResult {
                     columns: vec![RdbColumnMeta::simple(&name, RdbColumnType::Text, false)],
                     rows: vec![RdbRow {
                         values: vec![RdbValue::Text(val)],
@@ -299,7 +308,12 @@ impl RdbEngine {
                     command_tag: RdbCommandTag::Show,
                     rows_affected: 1,
                     tx_id: session.tx_id,
-                })
+                    truncated: false,
+                };
+                if let Some(cap) = result_cap {
+                    apply_rdb_result_cap(&mut res, cap)?;
+                }
+                Ok(res)
             }
             Statement::Copy { .. } => Err(RdbError::feature_not_supported(
                 "use RdbPort::copy_in or copy_out for COPY statements",

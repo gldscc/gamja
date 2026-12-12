@@ -3,7 +3,10 @@
 use model::{Error, Result};
 use vector::sparse::{BLOCK_SIZE, Bm25Params, PostingBlock, PostingList, bm25_tf};
 
-pub use vector::sparse::{SparseScoreMode, WandSearchScratch, wand_search_lists_with_scratch};
+pub use vector::sparse::{
+    SparseScoreMode, WandSearchScratch, wand_search_lists_with_df_and_scratch,
+    wand_search_lists_with_scratch,
+};
 
 fn new_block() -> PostingBlock {
     PostingBlock {

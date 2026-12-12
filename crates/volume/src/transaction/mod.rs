@@ -47,7 +47,7 @@ pub use read::overlay_row_materializations;
 pub use read::{PhysicalRangeBatch, Scan, Snapshot, Value};
 pub use reclaim::MAX_RECLAIM_BATCH_SEGMENTS;
 pub use store::{Activity, MemoryTelemetry, Store};
-pub use write::{CommitGuard, CommitGuards, Transaction};
+pub use write::{AppendedPageBudgetExceeded, CommitGuard, CommitGuards, Transaction};
 
 pub(crate) use epoch::{PaddedEpochShard, ReadViewRegistry, ViewSlotGuard};
 use epoch::{READ_VIEW_SHARDS, current_epoch_shard, current_view_shard};

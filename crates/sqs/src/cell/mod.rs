@@ -5,6 +5,7 @@ pub mod codec;
 pub mod fifo_order;
 pub(crate) use fifo_order::enqueue_ready_in_shard;
 mod msg_gate;
+mod peek;
 pub mod receive;
 mod refill;
 pub mod store;
@@ -17,7 +18,10 @@ use crate::{
     md5::{md5_of_attributes, md5_of_body},
 };
 pub use codec::SendMessageInput;
-use codec::{StoredDedupRecord, StoredDedupRecordRef, StoredMessageRecord, StoredMessageRecordRef};
+use codec::{
+    MoveClaim, StoredDedupRecordRef, StoredMessageRecord, StoredMessageRecordRef,
+    initial_receipt_gen,
+};
 use contracts::sqs::{SendMessageResp, SqsError, SqsResult};
 use model::time::Clock;
 use parking_lot::Mutex;
@@ -29,7 +33,7 @@ use std::{
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     },
 };
-use store::{CellDurableStore, dedup_key};
+use store::{CellDurableStore, dedup_key, transfer_key};
 use tokio::sync::Notify;
 use wheel::{TimerKind, TimingWheel};
 
@@ -37,9 +41,8 @@ pub const NUM_CELLS: usize = 16;
 /// Default maximum non-inflight resident message index entries kept in RAM per cell shard.
 pub const DEFAULT_MAX_RESIDENT_PER_CELL: usize = 256;
 const FIFO_DEDUP_WINDOW_MS: u64 = 300_000;
-/// Conditional FIFO commit attempts (dedup + group head CAS) before failing the send; sized so
-/// several writers contending on one hot group do not exhaust it.
-const MAX_FIFO_COMMIT_ATTEMPTS: usize = 64;
+/// Conditional send commit attempts for transfer dedup and FIFO group head contention.
+const MAX_CONDITIONAL_SEND_ATTEMPTS: usize = 64;
 pub(crate) const EXPIRED_DELETE_BATCH_SIZE: usize = 256;
 
 #[derive(Clone, Debug)]
@@ -49,6 +52,7 @@ pub(crate) struct MsgIndex {
     pub(crate) receipt_gen: u64,
     pub(crate) visibility_timer_id: Option<u64>,
     pub(crate) visible_at_ms: u64,
+    pub(crate) move_claim: MoveClaim,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +197,8 @@ pub struct QueueRuntime {
     pub(crate) ready_count: AtomicUsize,
     pub(crate) inflight_count: AtomicUsize,
     pub(crate) delayed_count: AtomicUsize,
+    pub(crate) move_claim_count: AtomicUsize,
+    pub(crate) move_claim_epoch: AtomicU64,
     pub(crate) fenced: AtomicBool,
     pub(crate) write_fence: parking_lot::RwLock<bool>,
 }
@@ -248,13 +254,24 @@ impl QueueRuntime {
         queue: &QueueRecord,
         req: impl Into<SendMessageInput<'a>>,
     ) -> SqsResult<SendMessageResp> {
-        self.send_message_inner(queue, req.into())
+        self.send_message_inner(queue, req.into(), None)
+    }
+
+    pub(crate) fn send_message_by_id<'a>(
+        &self,
+        queue: &QueueRecord,
+        req: impl Into<SendMessageInput<'a>>,
+        dedup_id: &str,
+    ) -> SqsResult<()> {
+        self.send_message_inner(queue, req.into(), Some(dedup_id))
+            .map(|_| ())
     }
 
     fn send_message_inner(
         &self,
         queue: &QueueRecord,
         req: SendMessageInput<'_>,
+        durable_dedup_id: Option<&str>,
     ) -> SqsResult<SendMessageResp> {
         let _write_guard = self.acquire_write_guard()?;
         let body_len = req.message_body.len();
@@ -274,7 +291,7 @@ impl QueueRuntime {
         let md5_attrs = md5_of_attributes(req.message_attributes);
         let md5_sys = md5_of_attributes(req.message_system_attributes);
 
-        let (group_id, dedup_info) = if queue.fifo {
+        let (group_id, fifo_dedup_id) = if queue.fifo {
             let group = req
                 .message_group_id
                 .filter(|s| !s.is_empty())
@@ -288,7 +305,11 @@ impl QueueRuntime {
                     "Value for parameter DelaySeconds is invalid for FIFO queues",
                 ));
             }
-            let dedup_id = match req.message_deduplication_id.filter(|s| !s.is_empty()) {
+            let dedup_id = match req
+                .message_deduplication_id
+                .filter(|s| !s.is_empty())
+                .or(durable_dedup_id)
+            {
                 Some(d) => d.to_owned(),
                 None if queue.content_based_dedup => {
                     let hash = Sha256::digest(req.message_body.as_bytes());
@@ -300,19 +321,29 @@ impl QueueRuntime {
                     ));
                 }
             };
-            let scope_key = if queue.dedup_scope == "messageGroup" {
-                group
-            } else {
-                ""
-            };
-            let dkey = dedup_key(&self.qhash, scope_key, &dedup_id);
-            (Some(group.to_owned()), Some((dedup_id, dkey)))
+            (Some(group.to_owned()), Some(dedup_id))
         } else {
             (req.message_group_id.map(str::to_owned), None)
         };
+        let dedup_info = if let Some(id) = durable_dedup_id {
+            Some((
+                transfer_key(&self.qhash, id),
+                contracts::sqs::DURABLE_SEND_DEDUP_LIFETIME_MS,
+            ))
+        } else {
+            let scope = group_id
+                .as_deref()
+                .filter(|_| queue.dedup_scope == "messageGroup");
+            fifo_dedup_id.as_deref().map(|id| {
+                (
+                    dedup_key(&self.qhash, scope.unwrap_or_default(), id),
+                    FIFO_DEDUP_WINDOW_MS,
+                )
+            })
+        };
 
         let max_attempts = if dedup_info.is_some() {
-            MAX_FIFO_COMMIT_ATTEMPTS
+            MAX_CONDITIONAL_SEND_ATTEMPTS
         } else {
             1
         };
@@ -325,10 +356,10 @@ impl QueueRuntime {
             .map(|g| self.fifo_publish.lock(g));
         for _ in 0..max_attempts {
             let now = self.clock.now_ms();
-            let expected_dedup_raw = if let Some((_, ref dkey)) = dedup_info {
+            let expected_dedup_raw = if let Some((ref dkey, _)) = dedup_info {
                 match self.durable.get_dedup_raw(dkey)? {
                     Some((existing, _)) if existing.expires_at_ms > now => {
-                        return Ok(send_resp_from_dedup(existing));
+                        return Ok(existing.into());
                     }
                     Some((_, raw)) => Some(raw),
                     None => None,
@@ -352,9 +383,18 @@ impl QueueRuntime {
                 _ => self.rr_cell.fetch_add(1, Ordering::Relaxed) % NUM_CELLS,
             };
             let cell = cell_idx as u16;
+            // Exact Standard cursor selection can observe the durable row before runtime
+            // publication. Use the same message gate through both commit and publication.
+            let _standard_op = (!queue.fifo).then(|| self.msg_ops.lock(cell_idx, seq));
             let sequence_number = fifo_ticket.as_ref().map(|_| format!("{seq:020}"));
-            let message_id =
-                format_message_id(&self.qhash, cell, seq, now, group_id.as_deref(), &md5_body);
+            let message_id = refill::format_message_id(
+                &self.qhash,
+                cell,
+                seq,
+                now,
+                group_id.as_deref(),
+                &md5_body,
+            );
             let (payload, slab_guard) = self.durable.store_payload_staged(req.message_body)?;
             let visible_at_ms = now.saturating_add(u64::from(delay_secs) * 1000);
 
@@ -366,8 +406,11 @@ impl QueueRuntime {
                 visible_at_ms,
                 receive_count: 0,
                 first_receive_ts_ms: None,
+                last_receive_ts_ms: None,
+                receipt_gen: initial_receipt_gen(),
+                move_claim: MoveClaim::None,
                 group_id: group_id.as_deref(),
-                dedup_id: dedup_info.as_ref().map(|(id, _)| id.as_str()),
+                dedup_id: fifo_dedup_id.as_deref(),
                 sequence_number: sequence_number.as_deref(),
                 md5_of_body: &md5_body,
                 md5_of_attributes: md5_attrs.as_deref(),
@@ -377,29 +420,30 @@ impl QueueRuntime {
                 payload: &payload,
             };
 
-            if let (Some((_, dkey)), Some(ticket)) = (&dedup_info, &fifo_ticket) {
+            if let Some((dkey, dedup_window_ms)) = &dedup_info {
                 let dedup_rec = StoredDedupRecordRef {
-                    expires_at_ms: now.saturating_add(FIFO_DEDUP_WINDOW_MS),
+                    expires_at_ms: now.saturating_add(*dedup_window_ms),
                     message_id: &message_id,
                     sequence_number: sequence_number.as_deref(),
                     md5_of_body: &md5_body,
                     md5_of_attributes: md5_attrs.as_deref(),
                     md5_of_system_attributes: md5_sys.as_deref(),
                 };
+                let head_cas = fifo_ticket.as_ref().map(|ticket| fifo_order::GroupHeadCas {
+                    key: &ticket.head_key,
+                    expected_raw: ticket.expected_raw.as_deref(),
+                    next: codec::StoredGroupHeadRecord {
+                        last_seq: seq,
+                        writer_id: self.writer_id,
+                    },
+                });
                 let committed = self.durable.put_message_with_dedup_ref(
                     &self.qhash,
                     &stored,
                     dkey,
                     &dedup_rec,
                     expected_dedup_raw.as_deref(),
-                    &fifo_order::GroupHeadCas {
-                        key: &ticket.head_key,
-                        expected_raw: ticket.expected_raw.as_deref(),
-                        next: codec::StoredGroupHeadRecord {
-                            last_seq: seq,
-                            writer_id: self.writer_id,
-                        },
-                    },
+                    head_cas.as_ref(),
                 )?;
                 if !committed {
                     drop(slab_guard);
@@ -407,7 +451,7 @@ impl QueueRuntime {
                     if let Some(winner) = self.durable.get_dedup(dkey)?
                         && winner.expires_at_ms > recheck_now
                     {
-                        return Ok(send_resp_from_dedup(winner));
+                        return Ok(winner.into());
                     }
                     self.resync_sequences_from_store()?;
                     std::thread::yield_now();
@@ -451,9 +495,10 @@ impl QueueRuntime {
                         MsgIndex {
                             group_id,
                             state,
-                            receipt_gen: 1,
+                            receipt_gen: initial_receipt_gen(),
                             visibility_timer_id: None,
                             visible_at_ms,
+                            move_claim: MoveClaim::None,
                         },
                     );
                 } else {
@@ -512,7 +557,9 @@ impl QueueRuntime {
             });
         }
 
-        Err(SqsError::internal("FIFO commit retry limit exceeded"))
+        Err(SqsError::internal(
+            "Conditional send commit retry limit exceeded",
+        ))
     }
 
     fn resync_sequences_from_store(&self) -> SqsResult<()> {
@@ -565,46 +612,8 @@ impl QueueRuntime {
         self.ready_count.store(0, Ordering::Relaxed);
         self.inflight_count.store(0, Ordering::Relaxed);
         self.delayed_count.store(0, Ordering::Relaxed);
-
+        self.reset_move_claims();
         self.durable.purge_queue_records(&self.qhash)?;
         Ok(())
     }
-}
-
-fn send_resp_from_dedup(existing: StoredDedupRecord) -> SendMessageResp {
-    SendMessageResp {
-        message_id: existing.message_id,
-        md5_of_message_body: existing.md5_of_body,
-        md5_of_message_attributes: existing.md5_of_attributes,
-        md5_of_message_system_attributes: existing.md5_of_system_attributes,
-        sequence_number: existing.sequence_number,
-    }
-}
-
-fn format_message_id(
-    qhash: &[u8; 8],
-    cell: u16,
-    seq: u64,
-    ts_ms: u64,
-    group_id: Option<&str>,
-    md5_body: &str,
-) -> String {
-    let mut h = Sha256::new();
-    h.update(qhash);
-    h.update(cell.to_be_bytes());
-    h.update(seq.to_be_bytes());
-    h.update(ts_ms.to_be_bytes());
-    if let Some(g) = group_id {
-        h.update(g.as_bytes());
-    }
-    h.update(md5_body.as_bytes());
-    let d = h.finalize();
-    format!(
-        "{}-{}-{}-{}-{}",
-        model::hex::encode(&d[0..4]),
-        model::hex::encode(&d[4..6]),
-        model::hex::encode(&d[6..8]),
-        model::hex::encode(&d[8..10]),
-        model::hex::encode(&d[10..16]),
-    )
 }

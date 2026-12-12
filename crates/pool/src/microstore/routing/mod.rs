@@ -21,11 +21,16 @@ pub(crate) use backfill::{
 };
 
 use super::{MicroStoreRouter, MicroStoreShard};
+use contracts::table::TableId;
 use model::{
     DatasetId, Error, Result,
     binary::{Endian, Magic, open_sealed_frame, read_u64_be, seal_versioned_frame},
 };
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 use volume::{KvOp, Store};
 
 pub(crate) const DATASET_ROUTE_DOMAIN: &[u8] = b"gamja/microstore/dataset/v1";
@@ -400,6 +405,28 @@ impl MicroStoreRouter {
         let rebuilt = backfill::rebuild_routes(shards)?;
         self.topology.store(Arc::new(rebuilt));
         Ok(())
+    }
+
+    /// Snapshot of table route pins owned by writable local shards, including pins whose
+    /// descriptors are gone. Table route keys are the existing raw big-endian 8-byte ids.
+    pub fn writable_pinned_table_ids(&self) -> Vec<TableId> {
+        let topology = self.topology.load();
+        let writable: HashSet<_> = topology
+            .shards
+            .iter()
+            .filter(|shard| !shard.is_fenced() && !shard.runtime().is_follower())
+            .map(|shard| shard.shard_id)
+            .collect();
+        topology
+            .key_routes
+            .iter()
+            .filter(|(_, shard_id)| writable.contains(shard_id))
+            .filter_map(|(key, _)| {
+                let bytes = key.as_slice().try_into().ok()?;
+                let id = TableId(u64::from_be_bytes(bytes));
+                id.validate().ok().map(|()| id)
+            })
+            .collect()
     }
 
     /// Returns `true` if `key` currently has a durable route pin in the router topology.

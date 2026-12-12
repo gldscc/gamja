@@ -24,7 +24,7 @@ use model::time::{Clock, SystemClock};
 use parking_lot::Mutex;
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, atomic::AtomicBool},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -90,7 +90,7 @@ pub struct SqsEngine {
     pub(crate) clock: Arc<dyn Clock>,
     pub(crate) queue_locks: Mutex<HashMap<String, Arc<QueueLifecycleGate>>>,
     pub(crate) runtimes: Mutex<HashMap<String, Arc<QueueRuntime>>>,
-    pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub(crate) active_move_cancels: Mutex<HashMap<String, Arc<dlq::MoveCancel>>>,
     pub(crate) self_weak: Mutex<std::sync::Weak<Self>>,
     pub(crate) stop_tx: watch::Sender<bool>,
     timer_task: Mutex<Option<JoinHandle<()>>>,
@@ -396,53 +396,6 @@ impl SqsEngine {
             touched_queues.insert(entry.queue_pk);
         }
         let _ = touched_queues;
-    }
-
-    fn redrive_to_dlq(
-        &self,
-        source: &QueueRecord,
-        source_rt: &QueueRuntime,
-        dlq_arn: &str,
-        cand: crate::cell::ExpiredDlqCandidate,
-    ) -> SqsResult<()> {
-        let res = (|| {
-            let (dlq, dlq_rt) = self.resolve_queue_by_arn(dlq_arn)?;
-            if !dlq.allows_redrive_from(&source.queue_arn) {
-                return Err(SqsError::access_denied(
-                    "DLQ RedriveAllowPolicy denies source",
-                ));
-            }
-            let Some(body) = source_rt.load_dlq_payload(&cand)? else {
-                return Ok(());
-            };
-            let source_arn =
-                queue_aws_arn(&self.config.region, &source.namespace, &source.queue_name);
-            let mut sys_attrs = cand.record.message_system_attributes.clone();
-            sys_attrs.insert(
-                "DeadLetterSourceArn".to_owned(),
-                contracts::sqs::SqsMessageAttributeValue {
-                    data_type: "String".to_owned(),
-                    string_value: Some(source_arn),
-                    ..Default::default()
-                },
-            );
-            dlq_rt.send_message(
-                &dlq,
-                crate::cell::SendMessageInput {
-                    message_body: &body,
-                    delay_seconds: Some(0),
-                    message_attributes: &cand.record.message_attributes,
-                    message_system_attributes: &sys_attrs,
-                    message_deduplication_id: cand.record.dedup_id.as_deref(),
-                    message_group_id: cand.record.group_id.as_deref(),
-                },
-            )?;
-            source_rt.remove_after_dlq_move(source, &cand)
-        })();
-        if res.is_err() {
-            source_rt.abort_dlq_move(source, &cand);
-        }
-        res
     }
 
     pub(crate) async fn receive_with_long_poll(
