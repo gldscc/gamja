@@ -456,7 +456,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     );
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_tgt)?, &b_tgt, Some(&bob));
 
-    // 5. Block API clone + open + overlay write writes GJBR02 (and keeps adopted owner on write).
+    // 5. Block API clone + open + overlay write writes GJBR02 (and stays ownerless).
     let block =
         NativeBlockShard::new_for_test_with_format(Arc::clone(&store), ShardId(2), source.clone());
     let vol = VolumeId([0x42; 16]);
@@ -465,18 +465,28 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
     let cloned = block.clone_volume_cow_branch(vol, b_blk.clone(), None)?;
     drop(cloned);
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_blk)?, &b_blk, None);
-    branches.adopt_legacy_owner(&b_blk, &alice)?;
+    let before = raw_ref_bytes(&store, &b_blk)?;
+    assert!(matches!(
+        branches.adopt_legacy_owner(&b_blk, &alice),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(raw_ref_bytes(&store, &b_blk)?, before);
     let opened = block.open_volume_cow_branch(vol, b_blk.clone(), None)?;
     opened.write(0, &vec![0x7C; SECTOR_BYTES])?;
-    assert_gjbr02_frame(&raw_ref_bytes(&store, &b_blk)?, &b_blk, Some(&alice));
+    assert_gjbr02_frame(&raw_ref_bytes(&store, &b_blk)?, &b_blk, None);
 
-    // 6. Projection overlay write + receipt retirement writes GJBR02 and preserves adopted owner.
+    // 6. Projection overlay write + receipt retirement keeps the projection ownerless.
     let b_proj = BranchId::parse("user/v2-proj")?;
     let proj = pool.projection_store(source.clone());
     let pid = ProjectionId::parse("v2-proj")?;
     proj.create_projection(&make_projection_req(pid.as_str(), &b_proj)?)?;
     assert_gjbr02_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj, None);
-    branches.adopt_legacy_owner(&b_proj, &alice)?;
+    let before = raw_ref_bytes(&store, &b_proj)?;
+    assert!(matches!(
+        branches.adopt_legacy_owner(&b_proj, &alice),
+        Err(Error::Conflict(_))
+    ));
+    assert_eq!(raw_ref_bytes(&store, &b_proj)?, before);
     let file = proj.create_overlay_file(&pid, ROOT_INODE, "f.bin", 0o644, "alice", &[])?;
     proj.write_overlay(
         &pid,
@@ -485,7 +495,7 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
         &[0xCC; 64],
         ProjectionActor::new("alice", &[]),
     )?;
-    assert_gjbr02_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj, Some(&alice));
+    assert_gjbr02_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj, None);
     // Full overwrite retires the first receipt and updates branch metadata again.
     proj.write_overlay(
         &pid,
@@ -494,6 +504,78 @@ fn gjbr02_writes_v2_frames_and_preserves_adopted_owner_across_all_paths() -> Res
         &[0xDD; 64],
         ProjectionActor::new("alice", &[]),
     )?;
-    assert_gjbr02_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj, Some(&alice));
+    assert_gjbr02_frame(&raw_ref_bytes(&store, &b_proj)?, &b_proj, None);
+    Ok(())
+}
+
+#[test]
+fn activated_rewrites_keep_legacy_frames_adoptable() -> Result<()> {
+    struct StopAfterFence;
+    impl contracts::storage::KvDurabilityPort for StopAfterFence {
+        fn after_commit(&self, _: u64, _: u64) -> Result<()> {
+            Err(Error::backend_message("interrupt after durable fence"))
+        }
+    }
+    let dir = tempfile::tempdir()?;
+    let pool = Pool::create_image(dir.path().join("pending.img"), 64 << 20, Limits::default())?;
+    let store = pool.raw_store();
+    let source = BranchFrameFormatSource::new_gjbr01();
+    let branches = BranchStore::new(store.clone(), source.clone());
+    let target = BranchId::parse("pending-target")?;
+    let child = BranchId::parse("pending-child")?;
+    let plain = BranchId::parse("pending-delete")?;
+    let member = BranchId::parse("pending-member")?;
+    for id in [&target, &child, &plain, &member] {
+        seed_legacy_branch(
+            &store,
+            &CreateBranchReq {
+                branch_id: id.clone(),
+                parent_branch: (id == &child).then(|| target.clone()),
+                scope: BranchScope::Bucket("b".into()),
+                as_of: None,
+                owner: None,
+            },
+        )?;
+    }
+    source.latch_gjbr02();
+    branches.open_view(&child, None)?.put(b"key", b"v")?;
+    assert_gjbr01_frame(&raw_ref_bytes(&store, &child)?, &child);
+    branches.merge_branch(&MergeBranchReq {
+        source_branch: child.clone(),
+        target_branch: target.clone(),
+        strategy: MergeStrategy::FastForward,
+    })?;
+    assert_eq!(branches.get_branch(&child)?.status, BranchStatus::Merged);
+    assert_eq!(branches.get_branch(&target)?.overlay_key_count, 1);
+
+    let phase = crate::branch::AnchorPhase::Deleting;
+    branches.anchor_snapshot_cut("pending", AsOfPoint::Latest, None, 1)?;
+    branches.fence_snapshot_anchor("pending", 2, phase)?;
+    let interrupted = BranchStore::with_bridge(store.clone(), Arc::new(StopAfterFence), source);
+    let delete = |id: &BranchId| DeleteBranchReq {
+        branch_id: id.clone(),
+    };
+    assert!(interrupted.delete_branch(&delete(&plain)).is_err());
+    assert!(
+        interrupted
+            .fenced_delete_branch(&delete(&member), "pending", 2, phase)
+            .is_err()
+    );
+    for id in [&plain, &member] {
+        assert_eq!(branches.get_branch(id)?.status, BranchStatus::Deleted);
+    }
+    let alice = owner("alice");
+    for id in [&child, &target, &plain, &member] {
+        assert_gjbr01_frame(&raw_ref_bytes(&store, id)?, id);
+        branches.adopt_legacy_owner(id, &alice)?;
+        assert_gjbr02_frame(&raw_ref_bytes(&store, id)?, id, Some(&alice));
+    }
+    branches.open_view(&target, None)?.put(b"key", b"new")?;
+    assert_gjbr02_frame(&raw_ref_bytes(&store, &target)?, &target, Some(&alice));
+    branches.delete_branch(&delete(&plain))?;
+    branches.fenced_delete_branch(&delete(&member), "pending", 2, phase)?;
+    for id in [&plain, &member] {
+        assert!(matches!(raw_ref_bytes(&store, id), Err(Error::NotFound)));
+    }
     Ok(())
 }

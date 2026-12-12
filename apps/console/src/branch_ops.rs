@@ -97,9 +97,26 @@ impl BranchPort for RpcBranchBackend {
         match self.client.call(&BranchRpcReq::AdoptLegacyOwner {
             branch_id: branch_id.clone(),
             owner: owner.clone(),
-        })? {
-            BranchRpcResp::Unit => Ok(()),
-            _ => Err(unexpected_rpc_reply("BranchRpcResp::Unit")),
+        }) {
+            Ok(BranchRpcResp::Unit) => Ok(()),
+            Ok(_) => Err(unexpected_rpc_reply("BranchRpcResp::Unit")),
+            // Released agents reject unknown request variants during wire decoding.
+            Err(err) => {
+                let unknown_method = |message: &str| {
+                    message.eq_ignore_ascii_case("unimplemented")
+                        || message.eq_ignore_ascii_case("unknown method")
+                };
+                let unsupported = match &err {
+                    Error::Corruption(message) => message == "invalid RPC wire payload",
+                    Error::InvalidArgument(message) => unknown_method(message),
+                    Error::Backend(cause) => unknown_method(&cause.to_string()),
+                    _ => false,
+                };
+                if unsupported && self.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
+                    return Err(Error::FeatureNotActive);
+                }
+                Err(err)
+            }
         }
     }
 

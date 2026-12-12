@@ -198,12 +198,31 @@ fn decode_ref_v2(bytes: &[u8]) -> Result<BranchRef> {
     Ok(meta)
 }
 
+/// Preserve eligibility for legacy owner adoption until the owner is recorded.
+pub fn encode_branch_rewrite(
+    meta: &BranchRef,
+    stored: BranchFrameFormat,
+    current: BranchFrameFormat,
+) -> Result<Vec<u8>> {
+    let format = if stored == BranchFrameFormat::Gjbr01 && meta.owner.is_none() {
+        stored
+    } else {
+        current
+    };
+    encode_branch_ref(meta, format)
+}
+
 /// Decodes and BLAKE3-verifies a `GJBR01` (`owner: None`) or `GJBR02` [`BranchRef`] frame.
 pub fn decode_ref(bytes: &[u8]) -> Result<BranchRef> {
+    decode_ref_with_format(bytes).map(|(meta, _)| meta)
+}
+
+/// Return the verified record and the format of the same frame.
+pub fn decode_ref_with_format(bytes: &[u8]) -> Result<(BranchRef, BranchFrameFormat)> {
     if bytes.starts_with(REF_MAGIC_V2) {
-        decode_ref_v2(bytes)
+        Ok((decode_ref_v2(bytes)?, BranchFrameFormat::Gjbr02))
     } else if bytes.starts_with(REF_MAGIC) {
-        decode_ref_v1(bytes)
+        Ok((decode_ref_v1(bytes)?, BranchFrameFormat::Gjbr01))
     } else {
         Err(Error::Corruption("corrupt BranchRef: invalid magic".into()))
     }

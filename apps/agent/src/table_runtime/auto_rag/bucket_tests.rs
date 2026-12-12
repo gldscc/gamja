@@ -8,7 +8,9 @@ use super::{
     catalog_port::GenerationActivation,
 };
 use crate::{
-    catalog::{AgentBranchRpc, Catalog},
+    catalog::{
+        AgentBranchRpc, Catalog, MicroStoreBranchRouter, StackBranchDeps, StackBranchService,
+    },
     runtime::microstore_routing::MicroStoreTableRouter,
     table_runtime::{TableRuntime, TableRuntimeConfig},
 };
@@ -21,8 +23,8 @@ use contracts::{
         rpc::{AutoRagRpcReq, AutoRagRpcResp},
     },
     branch::{
-        AsOfPoint, BranchId, BranchRef, BranchScope, BranchSelector, CreateBranchReq,
-        DeleteBranchReq,
+        AsOfPoint, BranchFrameFormatSource, BranchId, BranchRef, BranchScope, BranchSelector,
+        CreateBranchReq, DeleteBranchReq,
     },
     branch_rpc::{BranchRpcReq, BranchRpcResp},
     containers::UploadActivity,
@@ -217,7 +219,12 @@ impl SingleNodeFixture {
             group_id: ReplicaGroupId([7; 16]),
             ..TableRuntimeConfig::default()
         };
-        let tr = TableRuntime::open(owner.raw_store(), owner.runtime().clone(), cfg)?;
+        let tr = TableRuntime::open(
+            owner.raw_store(),
+            owner.runtime().clone(),
+            cfg,
+            BranchFrameFormatSource::new_gjbr02(),
+        )?;
         Ok(Self { owner, gc, tr })
     }
 
@@ -1696,6 +1703,7 @@ impl K4BucketFixture {
             disks,
             16 << 20,
             Some(fabric),
+            BranchFrameFormatSource::new_gjbr02(),
         )?);
         let guard = router.shards();
         let specs: Vec<_> = guard.iter().map(|s| (s.owner.as_ref(), 1usize)).collect();
@@ -1717,6 +1725,35 @@ fn branches_serve_while_staging_shard_is_fenced_before_swap() -> Result<()> {
 #[test]
 fn as_of_reads_fail_closed_when_new_generation_is_fenced_before_job_checkpoint() -> Result<()> {
     assert_fenced_generation_reads(true)
+}
+
+fn bucket_branch_rpc(
+    router: &Arc<MicroStoreRouter>,
+    catalog: Arc<Catalog>,
+    slab: Arc<dyn SlabPort>,
+    table_router: &Arc<MicroStoreTableRouter>,
+    rpc: &Arc<AgentAutoRagRpc>,
+) -> AgentBranchRpc {
+    let branch_router = Arc::new(MicroStoreBranchRouter::new(
+        router.clone(),
+        catalog.clone(),
+        table_router.clone(),
+    ));
+    let stack = Arc::new(StackBranchService::new(StackBranchDeps {
+        branch_router: branch_router.clone(),
+        catalog,
+        table_router: table_router.clone(),
+        table_port: table_router.clone(),
+        ensure_port: table_router.clone(),
+    }));
+    AgentBranchRpc::new(
+        branch_router,
+        slab,
+        table_router.clone(),
+        rpc.clone(),
+        None,
+        stack,
+    )
 }
 
 fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
@@ -1746,14 +1783,7 @@ fn assert_fenced_generation_reads(commit_swap: bool) -> Result<()> {
         .with_table_id_authority(Arc::new(EmbeddedTableIdCatalog)),
     );
     let rpc = Arc::new(AgentAutoRagRpc::new(Arc::clone(&table_router)));
-    let branch_rpc = AgentBranchRpc::new(
-        Arc::clone(&router),
-        catalog,
-        slab,
-        Arc::clone(&table_router),
-        Arc::clone(&rpc),
-        None,
-    );
+    let branch_rpc = bucket_branch_rpc(&router, catalog, slab, &table_router, &rpc);
     let authority = rpc.authority_engine()?;
     let rag = authority.auto_rag();
     let reader = Arc::new(InMemBucketReader::new());
@@ -2047,13 +2077,12 @@ fn assert_cross_shard_generation_history(fence_later_staging: bool) -> Result<()
     let rag = auth_rt.auto_rag();
     rag.set_generation_drain_ms(u64::MAX);
     rag.generation_clock_ms.store(1_000, Ordering::Relaxed);
-    let branch_rpc = Arc::new(AgentBranchRpc::new(
-        Arc::clone(&router),
+    let branch_rpc = Arc::new(bucket_branch_rpc(
+        &router,
         catalog,
         slab,
-        Arc::clone(&table_router),
-        Arc::clone(&rpc),
-        None,
+        &table_router,
+        &rpc,
     ));
     let branch_reader: Arc<dyn AutoRagBranchReader> = branch_rpc.clone();
     rag.attach_branch_reader(Arc::downgrade(&branch_reader));
@@ -2341,6 +2370,7 @@ fn fork_branch(rpc: &AgentBranchRpc, scope: &str, name: &str, as_of: u64) -> Res
         parent_branch: None,
         scope: BranchScope::Table(scope.to_string()),
         as_of: Some(AsOfPoint::TimestampMs(as_of)),
+        owner: None,
     }))?;
     assert!(matches!(response, BranchRpcResp::CreatedBranch(_)));
     Ok(branch_id)

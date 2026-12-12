@@ -976,6 +976,9 @@ mod tests {
             )],
             encoded.len(),
         )?;
+        origin_branches
+            .open_view(&branch_id, None)?
+            .put(b"legacy", b"write")?;
         owners.save_legacy_branch_owner(branch_id.as_str(), alice.principal.as_bytes())?;
         ops.validate_user_branch_selector(&alice, Some(branch_id.as_str()))
             .await
@@ -1062,16 +1065,40 @@ mod tests {
         ops.authorize_branch_scope(&alice, &projected_branch.scope, false)
             .await
             .expect("the projection branch scope permits IAM reads for Alice");
-        let access = ops
-            .validate_user_branch_selector(&alice, Some(branch_id.as_str()))
-            .await;
-        assert!(
-            matches!(
-                access,
+        for migrated in [false, true] {
+            if migrated {
+                assert_eq!(
+                    ops.run_branch_owner_migration().await?,
+                    MigrationOutcome::Unresolved
+                );
+                assert_eq!(ops.branch_migration_metrics().snapshot().conflict_total, 1);
+            }
+            assert!(matches!(
+                ops.validate_user_branch_selector(&alice, Some(branch_id.as_str()))
+                    .await,
                 Err(UserApiError::Forbidden("cross-tenant branch access denied"))
-            ),
-            "the stranded owner row must not authorize the projection branch: {access:?}"
-        );
+            ));
+            assert!(
+                ops.user_list_branches(&alice, None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(matches!(
+                ops.user_delete_branch(
+                    &alice,
+                    &DeleteBranchReq {
+                        branch_id: branch_id.clone()
+                    }
+                )
+                .await,
+                Err(UserApiError::Forbidden("cross-tenant branch access denied"))
+            ));
+            assert_eq!(
+                ops.catalogs.branches.get_branch(&branch_id)?,
+                projected_branch
+            );
+        }
         Ok(())
     }
 
@@ -1136,6 +1163,12 @@ mod tests {
                                 }
                             }
                             BranchRpcReq::AdoptLegacyOwner { branch_id, owner } => {
+                                if branches.branch_frame_format()? == BranchFrameFormat::Gjbr01 {
+                                    return Err(Error::corruption("invalid RPC wire payload"));
+                                }
+                                if branch_id.as_str() == "unavailable" {
+                                    return Err(Error::backend_message("shard unavailable"));
+                                }
                                 if branch_id == orphan {
                                     orphan_attempts.lock().push(Instant::now());
                                 }
@@ -1222,9 +1255,11 @@ mod tests {
             );
         }
         assert!(!owners.branch_owner_migration_done()?);
-        ops.validate_user_branch_selector(&alice, Some(existing.as_str()))
-            .await
-            .expect("legacy owner retains access after adoption NotFound");
+        assert!(matches!(
+            ops.validate_user_branch_selector(&alice, Some(existing.as_str()))
+                .await,
+            Err(UserApiError::Forbidden(_))
+        ));
         assert!(matches!(
             ops.validate_user_branch_selector(&bob, Some(existing.as_str()))
                 .await,
@@ -1233,6 +1268,21 @@ mod tests {
 
         stop.send(true).expect("migration still retrying");
         worker.await.map_err(Error::backend)?;
+        let unavailable = BranchId::parse("unavailable")?;
+        branches.create_branch(&CreateBranchReq {
+            branch_id: unavailable.clone(),
+            parent_branch: None,
+            scope: BranchScope::Bucket("shared-bucket".into()),
+            as_of: None,
+            owner: None,
+        })?;
+        owners.save_legacy_branch_owner(unavailable.as_str(), b"alice")?;
+        assert!(matches!(
+            ops.validate_user_branch_selector(&alice, Some(unavailable.as_str()))
+                .await,
+            Err(UserApiError::Core(Error::ResourceExhausted(_)))
+        ));
+        assert_eq!(branches.get_branch(&unavailable)?.owner, None);
         server.shutdown()?;
         assert!(ops.catalogs.branches.branch_frame_format().is_err());
         Ok(())

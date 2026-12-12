@@ -13,7 +13,7 @@ use super::{
 };
 use crate::branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay};
 use branch::{
-    codec::{State, decode_ref, encode_branch_ref},
+    codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
     keys,
     view::resolve_as_of_snapshot,
 };
@@ -380,7 +380,9 @@ impl BranchStore {
             return Err(Error::Unauthorized);
         }
         let meta_key = keys::branch_meta_key(&req.branch_id);
-        let Some(branch_ref) = snap.get_with(&meta_key, decode_ref)? else {
+        let Some((branch_ref, stored)) =
+            snap.get_with(&meta_key, branch::codec::decode_ref_with_format)?
+        else {
             return Ok(());
         };
         drop(snap);
@@ -388,7 +390,7 @@ impl BranchStore {
         if branch_ref.status != BranchStatus::Deleted {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
-            let encoded = encode_branch_ref(&fenced, self.frame_format.current())?;
+            let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
             let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }

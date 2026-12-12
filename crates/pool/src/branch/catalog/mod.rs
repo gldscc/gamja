@@ -24,7 +24,7 @@ use crate::{
     approval::Runtime,
     branch::commit::{OwnedKvOp, commit_branch_ops, lock_catalog, lock_overlay},
 };
-use branch::{codec::encode_branch_ref, keys, view::get_branch_from_snapshot};
+use branch::{codec::encode_branch_rewrite, keys, view::stored_branch_from_snapshot};
 use contracts::{
     branch::{
         AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchFrameFormatSource, BranchId,
@@ -181,7 +181,7 @@ impl BranchStore {
         let _catalog_guard = lock_catalog();
         let _overlay_guard = lock_overlay(branch_id);
         let snap = self.store.snapshot()?;
-        let mut meta = get_branch_from_snapshot(&snap, branch_id)?;
+        let (mut meta, stored) = stored_branch_from_snapshot(&snap, branch_id)?;
         drop(snap);
         match meta.owner.as_ref() {
             Some(existing) if existing == owner => return Ok(()),
@@ -190,10 +190,15 @@ impl BranchStore {
                     format!("branch '{branch_id}' already has a different owner").into(),
                 ));
             }
+            None if stored == BranchFrameFormat::Gjbr02 => {
+                return Err(Error::Conflict(
+                    format!("branch '{branch_id}' is not a legacy branch").into(),
+                ));
+            }
             None => {}
         }
         meta.owner = Some(owner.clone());
-        let encoded = encode_branch_ref(&meta, frame_format)?;
+        let encoded = encode_branch_rewrite(&meta, stored, frame_format)?;
         let ops = [OwnedKvOp::Put(keys::branch_meta_key(branch_id), encoded)];
         commit_branch_ops(&self.store, self.bridge(), &ops, true)
     }

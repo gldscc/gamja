@@ -8,7 +8,7 @@ use crate::{
     keys,
 };
 use branch::{
-    codec::{State, decode_ref, encode_branch_ref},
+    codec::{State, decode_ref_with_format, encode_branch_rewrite},
     keys::{self as br_keys, branch_meta_key, branch_overlay_key, branch_state_key},
 };
 use contracts::{
@@ -66,7 +66,7 @@ pub(crate) fn apply_branch_transition(
         .generation();
     let meta_key = branch_meta_key(branch_id);
     let meta_raw = tx.get(&meta_key)?.ok_or(Error::NotFound)?;
-    let mut meta = decode_ref(&meta_raw)?;
+    let (mut meta, stored) = decode_ref_with_format(&meta_raw)?;
     if meta.status != BranchStatus::Active {
         return Err(contracts::table::branch_not_active(branch_id));
     }
@@ -129,7 +129,7 @@ pub(crate) fn apply_branch_transition(
     }
 
     meta.overlay_key_count = meta.overlay_key_count.saturating_add(added);
-    let encoded_meta = encode_branch_ref(&meta, frame_format)?;
+    let encoded_meta = encode_branch_rewrite(&meta, stored, frame_format)?;
     tx.put_branch_kv(&meta_key, &encoded_meta)?;
     state.last_overlay_gen = write_gen;
     tx.put_branch_kv(&state_key, &state.encode())?;

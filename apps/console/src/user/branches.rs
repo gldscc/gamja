@@ -158,8 +158,7 @@ impl UserOpsService {
     }
 
     /// Single canonical ownership check for selectors, list, projections, and every mutation:
-    /// Catalog ownership takes precedence. While migration runs, ownerless branches can still
-    /// be authorized by their legacy row.
+    /// The owning shard decides whether a matching legacy row can be adopted.
     async fn authorize_persisted_branch(
         &self,
         auth: &UserHttpAuth,
@@ -191,9 +190,24 @@ impl UserOpsService {
                 .find_legacy_branch_owner(branch.branch_id.as_str())?,
         };
         if let Some(raw) = raw {
-            return Ok(raw == check.legacy_caller.as_bytes());
-        }
-        if check.legacy_map.is_some() {
+            if raw != check.legacy_caller.as_bytes() {
+                return Ok(false);
+            }
+            match self
+                .catalogs
+                .branches
+                .adopt_legacy_owner(&branch.branch_id, check.caller)
+            {
+                Ok(()) => {}
+                Err(Error::FeatureNotActive) => return Ok(true),
+                Err(Error::Conflict(_) | Error::NotFound) => return Ok(false),
+                Err(_) => {
+                    return Err(
+                        Error::resource_exhausted("branch owner adoption unavailable").into(),
+                    );
+                }
+            }
+        } else if check.legacy_map.is_some() {
             return Ok(false);
         }
         // Migration may have adopted the owner and removed the row after the branch read.
@@ -201,8 +215,10 @@ impl UserOpsService {
             Ok(current) => {
                 Ok(current.scope == branch.scope && current.owner.as_ref() == Some(check.caller))
             }
-            Err(Error::NotFound) => Ok(false),
-            Err(err) => Err(err.into()),
+            Err(Error::NotFound | Error::Conflict(_)) => Ok(false),
+            Err(_) => {
+                Err(Error::resource_exhausted("branch owner verification unavailable").into())
+            }
         }
     }
 

@@ -9,10 +9,11 @@ use contracts::{
     block::VolumeId,
     branch::{
         AsOfPoint, BranchDiffEntry, BranchFrameFormat, BranchId, BranchOwner, BranchRef,
-        BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq, MergeBranchReq, MergeReport,
+        BranchScope, BranchSelector, CreateBranchReq, DeleteBranchReq, DiffBranchReq,
+        MergeBranchReq, MergeReport,
     },
-    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
     containers::{Directory, Kind as ContainerKind, RetireKind},
+    table::{BranchRpcError, BranchTableRpcResp, TableBranchContext, TableName, TableSchema},
 };
 use model::{DatasetId, Error, Result, cache::ShardedCache};
 use pool::{MicroStoreRouter, MicroStoreShard};

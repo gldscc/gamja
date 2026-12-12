@@ -650,6 +650,9 @@ fn ac1_stack_point_in_time_isolation_across_s3_table_and_vector_k4() {
         Arc::clone(&fx.branch_router),
         Arc::clone(&fx.slab),
         Arc::clone(&fx.table_router),
+        Arc::new(crate::table_runtime::AgentAutoRagRpc::new(Arc::clone(
+            &fx.table_router,
+        ))),
         None,
         Arc::clone(&fx.stack),
     );

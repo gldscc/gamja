@@ -18,7 +18,7 @@ use crate::{
 use branch::{
     BackfillOp, BackfillReport, BackfillStepReport, ChangePage, ChangeScanStats,
     DEFAULT_BACKFILL_BATCH, MAX_BRANCH_DEPTH,
-    codec::{State, decode_ref, encode_branch_ref},
+    codec::{State, decode_ref, encode_branch_ref, encode_branch_rewrite},
     keys::{self, HistoryChangeKind},
     view::{get_branch_from_snapshot, resolve_as_of_snapshot},
 };
@@ -280,8 +280,9 @@ impl BranchStore {
         if crate::backup::is_branch_worm_locked(&snap_check, req.branch_id.as_str())? {
             return Err(Error::Unauthorized);
         }
+        let (branch_ref, stored) =
+            branch::view::stored_branch_from_snapshot(&snap_check, &req.branch_id)?;
         drop(snap_check);
-        let branch_ref = self.get_branch(&req.branch_id)?;
         if branch_ref.status != BranchStatus::Deleted {
             let active_branches = self.list_branches(None)?;
             for other in &active_branches {
@@ -303,7 +304,7 @@ impl BranchStore {
             let mut fenced = branch_ref.clone();
             fenced.status = BranchStatus::Deleted;
             let meta_key = keys::branch_meta_key(&req.branch_id);
-            let encoded = encode_branch_ref(&fenced, self.frame_format.current())?;
+            let encoded = encode_branch_rewrite(&fenced, stored, self.frame_format.current())?;
             let fence_ops = [OwnedKvOp::Put(meta_key, encoded)];
             commit_branch_ops(&self.store, self.bridge(), &fence_ops, true)?;
         }
