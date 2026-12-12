@@ -3,6 +3,7 @@
 //! ETag scanning for reconciliation, and durable bucket auto-index job state persistence.
 
 use super::{
+    catchup::{dirty_generation_prefix, dirty_policy_prefix},
     indexer::{AutoRagIndexer, IndexObjectRequest, PolicyRevisionSuperseded},
     store::{
         bucket_creation_key, decode_doc_meta_inline, disabled_reservation_key, dlq_policy_prefix,
@@ -90,7 +91,9 @@ impl AutoRagWorker {
                 generation,
             ) {
                 Ok(success) => {
-                    self.commit_success_for_generation(policy, event, &success, None, generation)?;
+                    self.commit_success_for_generation(
+                        policy, event, &success, None, generation, None,
+                    )?;
                     Ok(AutoRagProcessOutcome {
                         policy_id: policy.policy_id.clone(),
                         succeeded: true,
@@ -203,6 +206,7 @@ impl AutoRagWorker {
         let batch_cap = (self.engine.store().limits().write_limit().operations / 2).max(16);
         let idx_prefix = idx_generation_prefix(policy_id, generation);
         let doc_prefix = doc_generation_prefix(policy_id, generation);
+        let dirty_prefix = dirty_generation_prefix(policy_id, generation);
         let mut total_deleted = 0usize;
 
         loop {
@@ -217,8 +221,11 @@ impl AutoRagWorker {
                 }
                 Ok(true)
             })?;
-            if batch.len() < batch_cap {
-                scan_snapshot_prefix(&snap, &doc_prefix, None, true, |k, _v| {
+            for prefix in [&doc_prefix, &dirty_prefix] {
+                if batch.len() >= batch_cap {
+                    break;
+                }
+                scan_snapshot_prefix(&snap, prefix, None, true, |k, _v| {
                     if batch.len() >= batch_cap {
                         return Ok(false);
                     }
@@ -443,6 +450,7 @@ impl AutoRagWorker {
         let prefixes = [
             (idx_policy_prefix(policy_id), true),
             (doc_policy_prefix(policy_id), false),
+            (dirty_policy_prefix(policy_id), false),
             (dlq_policy_prefix(policy_id), true),
         ];
         for (prefix, has_slab) in &prefixes {
@@ -488,6 +496,7 @@ impl AutoRagWorker {
         outcome: &ExecutedOutcome,
         clear_dlq: Option<&[u8]>,
         generation: u64,
+        repaired_key: Option<&[u8]>,
     ) -> Result<()> {
         let idx_k = idx_key_for_generation(
             &policy.policy_id,
@@ -511,6 +520,35 @@ impl AutoRagWorker {
 
         let _rmw_guard = WORKER_RMW_LOCKS[policy_rmw_shard(&policy.policy_id)].lock();
         self.engine.commit_auto_rag_tx(|tx| {
+            let old_idx = tx.get(&idx_k)?;
+            match encoded_rec {
+                Some(payload) => {
+                    let stored = payload.store_tx(tx, old_idx.as_deref())?;
+                    tx.put_auto_rag_kv(&idx_k, stored)?;
+                    if let Some(doc_bytes) = encoded_doc {
+                        tx.put_auto_rag_kv(&doc_k, doc_bytes)?;
+                    }
+                }
+                None => {
+                    release_slab_blob_tx(tx, old_idx.as_deref())?;
+                    if old_idx.is_some() {
+                        tx.delete_auto_rag_kv(&idx_k)?;
+                    }
+                    if tx.contains_key(&doc_k)? {
+                        tx.delete_auto_rag_kv(&doc_k)?;
+                    }
+                }
+            }
+            if let Some(dlq_k) = clear_dlq {
+                let old_dlq = tx.get(dlq_k)?;
+                release_slab_blob_tx(tx, old_dlq.as_deref())?;
+                tx.delete_auto_rag_kv(dlq_k)?;
+            }
+            // Clear the marker only with the repaired manifest. Serving dispatch
+            // already owns the event counters and DLQ.
+            if let Some(key) = repaired_key {
+                return tx.delete_auto_rag_kv(key);
+            }
             let snap = tx
                 .snapshot_ref()
                 .ok_or_else(|| Error::backend_message("auto-rag snapshot unavailable"))?;
@@ -536,30 +574,6 @@ impl AutoRagWorker {
                 }
             }
             let encoded_stats = encode_stats_inline(&stats)?;
-            let old_idx = tx.get(&idx_k)?;
-            match encoded_rec {
-                Some(payload) => {
-                    let stored = payload.store_tx(tx, old_idx.as_deref())?;
-                    tx.put_auto_rag_kv(&idx_k, stored)?;
-                    if let Some(doc_bytes) = encoded_doc {
-                        tx.put_auto_rag_kv(&doc_k, doc_bytes)?;
-                    }
-                }
-                None => {
-                    release_slab_blob_tx(tx, old_idx.as_deref())?;
-                    if old_idx.is_some() {
-                        tx.delete_auto_rag_kv(&idx_k)?;
-                    }
-                    if tx.contains_key(&doc_k)? {
-                        tx.delete_auto_rag_kv(&doc_k)?;
-                    }
-                }
-            }
-            if let Some(dlq_k) = clear_dlq {
-                let old_dlq = tx.get(dlq_k)?;
-                release_slab_blob_tx(tx, old_dlq.as_deref())?;
-                tx.delete_auto_rag_kv(dlq_k)?;
-            }
             tx.put_auto_rag_kv(&skey, encoded_stats)
         })
     }

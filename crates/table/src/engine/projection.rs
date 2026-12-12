@@ -20,7 +20,7 @@ use crate::{
 };
 use contracts::table::{
     AttributeType, AttributeValue, GlobalSecondaryIndex, Item, KeyScalar, LocalSecondaryIndex,
-    MAX_ITEM_BYTES, PartitionId, Projection, TableId, TableKey, TableSchema,
+    PartitionId, Projection, TableId, TableKey, TableSchema,
 };
 use model::{Error, Result};
 use std::{borrow::Cow, collections::BTreeSet};
@@ -95,6 +95,35 @@ pub struct ItemTransition<'a> {
     pub cdc: CdcEmission,
 }
 
+/// Synchronous projections only. User GSIs are maintained asynchronously via CDC.
+#[derive(Default, PartialEq)]
+pub(super) struct SecondaryProjections<'a> {
+    lsi: bool,
+    sync_gsi: bool,
+    ttl_attr: Option<&'a str>,
+    vector: bool,
+    hybrid: bool,
+}
+
+impl<'a> SecondaryProjections<'a> {
+    pub(super) fn for_schema(schema: &'a TableSchema) -> Self {
+        let ttl = schema.ttl.as_ref().filter(|ttl| ttl.enabled);
+        Self {
+            lsi: !schema.lsis.is_empty(),
+            sync_gsi: schema.is_platform_managed() && !schema.gsis.is_empty(),
+            ttl_attr: ttl.map(|ttl| ttl.attr_name.as_str()),
+            vector: !schema.vector_indexes.is_empty(),
+            hybrid: !schema.sparse_indexes.is_empty()
+                || !schema.payload_indexes.is_empty()
+                || !schema.multi_vector_indexes.is_empty(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
 /// `vec_delta`, table counters, and demand-gated `/cdc/` outbox inside `tx`.
 pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
@@ -139,14 +168,23 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         0
     };
 
-    project_lsis(tx, schema, key, old_item, new_item)?;
+    let projections = SecondaryProjections::for_schema(schema);
+    if projections.lsi {
+        project_lsis(tx, schema, key, old_item, new_item)?;
+    }
     validate_gsi_key_types(schema, new_item)?;
-    if schema.is_platform_managed() {
+    if projections.sync_gsi {
         crate::engine::platform::project_gsis_sync(tx, schema, key, old_item, new_item)?;
     }
-    project_ttl(tx, schema, key, old_item, new_item)?;
-    project_vec_deltas(tx, schema, key, new_item)?;
-    crate::engine::hybrid::proj::project_hybrid_indexes_tx(tx, schema, key, new_item)?;
+    if let Some(attr) = projections.ttl_attr {
+        project_ttl(tx, table_id, attr, key, old_item, new_item)?;
+    }
+    if projections.vector {
+        project_vec_deltas(tx, schema, key, new_item)?;
+    }
+    if projections.hybrid {
+        crate::engine::hybrid::proj::project_hybrid_indexes_tx(tx, schema, key, new_item)?;
+    }
 
     if old_item.is_none() && new_item.is_none() {
         return Ok(());
@@ -206,7 +244,7 @@ pub(crate) fn project_lsis(
             tx.delete(ok)?;
         }
         if let (Some(nk), Some(item)) = (new_k, new_item) {
-            let projected = project_lsi_item(item, schema, lsi);
+            let projected = project_lsi_item(Cow::Borrowed(item), schema, lsi);
             tx.put_owned(
                 nk,
                 encode_lsi_value_with_limit(&projected, schema.max_item_bytes())?,
@@ -224,17 +262,23 @@ fn extract_lsi_sk(item: &Item, lsi: &LocalSecondaryIndex) -> Result<Option<KeySc
 }
 
 fn project_lsi_item<'a>(
-    item: &'a Item,
+    item: Cow<'a, Item>,
     schema: &TableSchema,
     lsi: &LocalSecondaryIndex,
 ) -> Cow<'a, Item> {
-    match &lsi.projection {
-        Projection::All => Cow::Borrowed(item),
-        Projection::KeysOnly => Cow::Owned(copy_attrs(item, key_attr_names(schema, lsi, &[]))),
-        Projection::Include(extra) => {
-            Cow::Owned(copy_attrs(item, key_attr_names(schema, lsi, extra)))
+    let extra = match &lsi.projection {
+        Projection::All => return item,
+        Projection::KeysOnly => &[][..],
+        Projection::Include(extra) => extra.as_slice(),
+    };
+    let names = key_attr_names(schema, lsi, extra);
+    Cow::Owned(match item {
+        Cow::Borrowed(item) => copy_attrs(item, names),
+        Cow::Owned(mut item) => {
+            item.retain(|name, _| names.contains(name.as_str()));
+            item
         }
-    }
+    })
 }
 
 fn key_attr_names<'a>(
@@ -340,28 +384,23 @@ fn gsi_key_attr_names<'a>(
 
 fn project_ttl(
     tx: &mut TableWriteTx,
-    schema: &TableSchema,
+    table_id: TableId,
+    attr: &str,
     key: &TableKey,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
-    let Some(ttl) = &schema.ttl else {
-        return Ok(());
-    };
-    if !ttl.enabled {
-        return Ok(());
-    }
-    let old_ts = old_item.and_then(|item| parse_ttl_secs(item, &ttl.attr_name).ok().flatten());
+    let old_ts = old_item.and_then(|item| parse_ttl_secs(item, attr).ok().flatten());
     let new_ts = match new_item {
-        Some(item) => parse_ttl_secs(item, &ttl.attr_name)?,
+        Some(item) => parse_ttl_secs(item, attr)?,
         None => None,
     };
     if old_ts != new_ts {
         if let Some(ots) = old_ts {
-            tx.delete(&keys::ttl_key(schema.id, ots, key)?)?;
+            tx.delete(&keys::ttl_key(table_id, ots, key)?)?;
         }
         if let Some(nts) = new_ts {
-            tx.put(&keys::ttl_key(schema.id, nts, key)?, &[1])?;
+            tx.put(&keys::ttl_key(table_id, nts, key)?, &[1])?;
         }
     }
     Ok(())
@@ -507,36 +546,38 @@ pub fn validate_key_against_schema(
     }
 }
 
-/// Decodes an LSI entry, falling back to the primary row when the LSI entry is pointer-only.
+/// Resolve pointer entries through the same projection used to encode inline values.
+pub(super) fn resolve_lsi_value(
+    schema: &TableSchema,
+    lsi: &LocalSecondaryIndex,
+    raw: &[u8],
+    load: impl FnOnce() -> Result<Option<Item>>,
+) -> Result<Option<Item>> {
+    match decode_lsi_value_with_limit(raw, schema.max_item_bytes())? {
+        Some(item) => Ok(Some(item)),
+        None => {
+            Ok(load()?.map(|item| project_lsi_item(Cow::Owned(item), schema, lsi).into_owned()))
+        }
+    }
+}
+
 pub fn resolve_lsi_item_from_snap(
     snap: &volume::Snapshot,
     slab: &dyn contracts::slab::SlabPort,
-    table_id: TableId,
+    schema: &TableSchema,
+    lsi: &LocalSecondaryIndex,
     key: &TableKey,
     raw_lsi: &[u8],
 ) -> Result<Option<Item>> {
-    resolve_lsi_item_from_snap_with_limit(snap, slab, table_id, key, raw_lsi, MAX_ITEM_BYTES)
-}
-
-/// Decodes an LSI entry enforcing `max_item_bytes`, falling back to the primary row when pointer-only.
-pub fn resolve_lsi_item_from_snap_with_limit(
-    snap: &volume::Snapshot,
-    slab: &dyn contracts::slab::SlabPort,
-    table_id: TableId,
-    key: &TableKey,
-    raw_lsi: &[u8],
-    max_item_bytes: usize,
-) -> Result<Option<Item>> {
-    let r_key = keys::row_key(table_id, key)?;
+    let r_key = keys::row_key(schema.id, key)?;
     if !snapshot_row_is_visible(snap, &r_key)? {
         return Ok(None);
     }
-    match decode_lsi_value_with_limit(raw_lsi, max_item_bytes)? {
-        Some(item) => Ok(Some(item)),
-        None => snap.get_with(&r_key, |raw_row| {
-            decode_row_from_snapshot_with_limit(snap, slab, raw_row, max_item_bytes)
-        }),
-    }
+    resolve_lsi_value(schema, lsi, raw_lsi, || {
+        snap.get_with(&r_key, |raw_row| {
+            decode_row_from_snapshot_with_limit(snap, slab, raw_row, schema.max_item_bytes())
+        })
+    })
 }
 
 /// Decodes a materialized GSI entry, falling back to projecting the base row when pointer-only.

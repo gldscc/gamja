@@ -162,6 +162,19 @@ pub(crate) fn load_stored_stream_gens_snap(
         .unwrap_or_default())
 }
 
+fn legacy_active_generation(spec: &StreamSpecification) -> Option<StreamGeneration> {
+    if !spec.enabled {
+        return None;
+    }
+    Some(StreamGeneration {
+        label_ms: spec.label_ms,
+        view_type: spec.view_type?,
+        enabled: true,
+        activation_seq: 1,
+        closure_seq: None,
+    })
+}
+
 /// Returns retained stream generations for `PollCdcResp`, falling back to the active schema spec
 /// only if a legacy table enabled streams before generation tracking existed.
 pub(crate) fn load_stream_gens_for_poll(
@@ -173,20 +186,13 @@ pub(crate) fn load_stream_gens_for_poll(
         return Ok(stored.into_iter().map(|e| e.generation).collect());
     }
     let schema_key = keys::meta_key(schema.id, b"schema")?;
-    if let Some(snapshot_schema) = snap.get_with(&schema_key, decode_table_schema)?
-        && let Some(spec) = snapshot_schema.stream_specification
-        && spec.enabled
-        && let Some(view_type) = spec.view_type
-    {
-        return Ok(vec![StreamGeneration {
-            label_ms: spec.label_ms,
-            view_type,
-            enabled: true,
-            activation_seq: 1,
-            closure_seq: None,
-        }]);
-    }
-    Ok(Vec::new())
+    let schema = snap.get_with(&schema_key, decode_table_schema)?;
+    Ok(schema
+        .as_ref()
+        .and_then(|s| s.stream_specification.as_ref())
+        .and_then(legacy_active_generation)
+        .into_iter()
+        .collect())
 }
 
 fn load_stored_stream_gens_tx(
@@ -236,25 +242,14 @@ pub(crate) fn record_stream_transition_tx(
     let mut entries = load_stored_stream_gens_tx(tx, table_id)?;
     let orig = entries.clone();
 
-    // Seed a legacy pre-existing active generation if one is being closed or superseded.
+    // Start from the same active range that polling exposed before this transition.
     if entries.is_empty()
-        && let Some(prev) = prev_spec
-        && prev.enabled
-        && let Some(view_type) = prev.view_type
+        && let Some(generation) = prev_spec.and_then(legacy_active_generation)
     {
-        let same_active = next_spec.is_some_and(|n| n.enabled && n.label_ms == prev.label_ms);
-        if !same_active {
-            entries.push(StoredStreamGeneration {
-                generation: StreamGeneration {
-                    label_ms: prev.label_ms,
-                    view_type,
-                    enabled: false,
-                    activation_seq: 1,
-                    closure_seq: Some(cur_seq),
-                },
-                disabled_at_ms: Some(now_ms),
-            });
-        }
+        entries.push(StoredStreamGeneration {
+            generation,
+            disabled_at_ms: None,
+        });
     }
 
     match next_spec {
@@ -391,6 +386,116 @@ pub(crate) fn prune_stream_gens_tx(
 mod tests {
     use super::*;
     use model::binary::contract::{assert_rejects_legacy_json, assert_sealed_codec_contract};
+
+    #[test]
+    fn legacy_view_change_preserves_range_across_failover() -> Result<()> {
+        use crate::{
+            engine::{WriteContext, WriteOpKind},
+            test_support::{
+                K4TableCluster, assert_primary_to_follower_failover_parity,
+                assert_zero_residual_storage, put, simple_schema, tkey,
+            },
+        };
+        use contracts::table::{
+            AttributeValue, PartitionId, PollCdcReq, StreamConsumerPort, TableSchemaUpdate,
+        };
+
+        let mut cluster = K4TableCluster::new("legacy-stream-view")?;
+        let table_id = TableId(1);
+        let label = 1_700_000_000_000;
+        let spec = |view_type: Option<StreamViewType>| StreamSpecification {
+            enabled: view_type.is_some(),
+            view_type,
+            label_ms: label,
+        };
+        let update = |view| TableSchemaUpdate::SetStreamSpecification(spec(view));
+        let mut schema = simple_schema(table_id, "legacy_stream", "pk", false);
+        schema.stream_specification = Some(spec(Some(StreamViewType::KeysOnly)));
+        let req = PollCdcReq {
+            table_id,
+            partition_id: PartitionId(1),
+            after_sequence: 0,
+            limit: 4,
+        };
+        let ctx = WriteContext {
+            table_id,
+            kind: WriteOpKind::UpdateTableSchema,
+        };
+        let mut keys = Vec::new();
+        let mut expected = Vec::new();
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            engine.create_table(&schema)?;
+            let pk = format!("key-{shard}");
+            keys.push(vec![tkey(&pk, None)]);
+            put(
+                engine,
+                table_id,
+                [("pk".into(), AttributeValue::S(pk))].into(),
+            )?;
+            // Reproduce an enabled table written before generation tracking.
+            engine.execute_write_tx(table_id, &ctx, |tx| {
+                save_stored_stream_gens_tx(tx, table_id, &[])
+            })?;
+            let mut before = engine.poll_cdc(&req)?;
+            assert_eq!(before.records.len(), 1);
+            assert_eq!(before.records[0].sequence, 1);
+            assert_eq!(before.stream_generations.len(), 1);
+            let active = &mut before.stream_generations[0];
+            assert_eq!((active.label_ms, active.activation_seq), (label, 1));
+            assert_eq!(active.view_type, StreamViewType::KeysOnly);
+            active.view_type = StreamViewType::NewImage;
+
+            engine.update_table_schema(table_id, 0, &update(Some(StreamViewType::NewImage)))?;
+            let after = engine.poll_cdc(&req)?;
+            assert_eq!(after.stream_generations, before.stream_generations);
+            assert_eq!(after.records, before.records);
+            assert_eq!(cluster.follower_engines[shard].poll_cdc(&req)?, after);
+            assert!(matches!(
+                engine.update_table_schema(table_id, 0, &update(None)),
+                Err(Error::Conflict(_))
+            ));
+            expected.push(after);
+        }
+        assert_primary_to_follower_failover_parity(&mut cluster, table_id, &keys)?;
+        for (shard, engine) in cluster.primary_engines.iter().enumerate() {
+            let follower = &cluster.follower_engines[shard];
+            assert_eq!(engine.poll_cdc(&req)?, expected[shard]);
+            assert_eq!(follower.poll_cdc(&req)?, expected[shard]);
+            let stored = load_stored_stream_gens_snap(
+                &cluster.follower_stores[shard].snapshot()?,
+                table_id,
+            )?;
+            assert_eq!(stored.len(), 1);
+            assert_eq!(stored[0].generation, expected[shard].stream_generations[0]);
+
+            engine.update_table_schema(table_id, 1, &update(None))?;
+            engine.update_table_schema(table_id, 2, &update(Some(StreamViewType::OldImage)))?;
+            let reopened = engine.poll_cdc(&req)?;
+            assert_eq!(follower.poll_cdc(&req)?, reopened);
+            let [closed, new] = reopened.stream_generations.as_slice() else {
+                panic!("expected separate closed and active ranges");
+            };
+            assert_eq!(
+                (closed.label_ms, closed.activation_seq, closed.closure_seq),
+                (label, 1, Some(1))
+            );
+            assert_eq!(closed.view_type, StreamViewType::NewImage);
+            assert_eq!(
+                (new.label_ms, new.activation_seq, new.closure_seq),
+                (label + 1, 2, None)
+            );
+            // A tracked range must keep its own lower bound on subsequent view changes.
+            engine.update_table_schema(table_id, 3, &update(Some(StreamViewType::KeysOnly)))?;
+            let changed = follower.poll_cdc(&req)?;
+            assert_eq!(changed.stream_generations[0], *closed);
+            let mut tracked = new.clone();
+            tracked.view_type = StreamViewType::KeysOnly;
+            assert_eq!(changed.stream_generations[1], tracked);
+            engine.delete_table(table_id)?;
+        }
+        assert_zero_residual_storage(&cluster.primary_stores, &[table_id], &cluster.slab)?;
+        assert_zero_residual_storage(&cluster.follower_stores, &[table_id], &cluster.slab)
+    }
 
     #[test]
     fn generation_capacity_keeps_closed_history_with_retained_cdc() -> Result<()> {

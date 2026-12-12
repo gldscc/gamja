@@ -71,14 +71,20 @@ impl TableEngine {
         Ok(out)
     }
 
+    pub(super) fn begin_write_tx(&self) -> Result<TableWriteTx> {
+        let mut tx =
+            TableWriteTx::new(self.store.snapshot()?, self.cold_runtime.slab_port_cloned());
+        tx.multivec_cache = Some(Arc::clone(self.vector_registry.multivec_indexes()));
+        Ok(tx)
+    }
+
     pub(crate) fn run_write_tx_locked_deferred<T>(
         &self,
         table_id: TableId,
         ctx: &WriteContext,
         f: impl FnOnce(&mut TableWriteTx) -> Result<T>,
     ) -> Result<(T, PendingSlabRelease)> {
-        let snap = self.store.snapshot()?;
-        let mut wtx = TableWriteTx::new(snap, self.cold_runtime.slab_port_cloned());
+        let mut wtx = self.begin_write_tx()?;
         let out = f(&mut wtx)?;
         let pending = self.commit_write_tx_locked_deferred(table_id, ctx, wtx)?;
         Ok((out, pending))

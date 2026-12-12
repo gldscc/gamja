@@ -32,6 +32,8 @@ mod shared_approval;
 mod shield_sync;
 #[path = "integration/sqs_rpc.rs"]
 mod sqs_rpc;
+#[path = "integration/table_cdc.rs"]
+mod table_cdc;
 #[path = "integration/table_vector_runtime.rs"]
 mod table_vector_runtime;
 #[path = "integration/wave16a_multishard.rs"]

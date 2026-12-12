@@ -169,9 +169,10 @@ impl AutoRagCatalogPort for WeakRouterTableTarget {
         &self,
         spec: &TableSpec,
         generation: &TableGeneration,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
         self.router()?
-            .create_table_with_generation(spec, generation)
+            .create_table_with_generation(spec, generation, clock)
     }
 
     fn create_hidden_generation_table(
@@ -188,10 +189,14 @@ impl AutoRagCatalogPort for WeakRouterTableTarget {
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
-        activated_at_ms: u64,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
         self.router()?
-            .swap_table_name_binding(name, expected_old_id, new_id, activated_at_ms)
+            .swap_table_name_binding(name, expected_old_id, new_id, clock)
+    }
+
+    fn finish_generation_swap(&self, name: &TableName, old: TableId, new: TableId) -> Result<()> {
+        self.router()?.finish_generation_swap(name, old, new)
     }
 
     fn delete_table(&self, table_id: TableId) -> Result<()> {

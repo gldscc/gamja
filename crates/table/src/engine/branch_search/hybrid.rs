@@ -244,7 +244,7 @@ fn run_branch_dense_leg(
                                 ctx.table_id,
                                 doc_id as u32,
                                 Some(&state.cache),
-                            )? && !ctx.delta.shadowed.contains(&key)
+                            )? && !ctx.delta.shadowed.contains_key(&key)
                             {
                                 combined.push((key, dist));
                             }
@@ -478,10 +478,13 @@ fn hydrate_branch_item_if_requested(
     if !include_item {
         return Ok(None);
     }
-    if let Some(item) = delta.live_item_by_key(key) {
-        return Ok(Some(item.clone()));
+    match delta.shadowed.get(key) {
+        Some(Some(idx)) => Ok(Some(delta.live_rows[*idx].item.clone())),
+        Some(None) => Err(Error::corruption(
+            "masked branch row reached hybrid hydration",
+        )),
+        None => hydrate_main_row_optional(engine, snap, table_id, key),
     }
-    hydrate_main_row_optional(engine, snap, table_id, key)
 }
 
 fn build_delta_payload_mask(

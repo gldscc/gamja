@@ -5,7 +5,7 @@ use crate::{
         TableEngine,
         branch_view::{TableBranchViewExt, is_main_latest_context, selector_from_context},
         codec::{decode_lsi_value, parse_pk_ord_from_row_key, row_is_expired},
-        projection::{enforce_split_range_snapshot, project_gsi_item},
+        projection::{enforce_split_range_snapshot, project_gsi_item, resolve_lsi_value},
         scanner::{
             PageCollector, PreparedQuery, ResolvedIndex, gsi_query_start_after, gsi_sk_bounds,
             lsi_query_start_after, lsi_sk_bounds, pk_segment, primary_query_start_after,
@@ -46,9 +46,7 @@ impl TableEngine {
             return self.get_item_impl(req);
         }
         let sel = selector.ok_or(Error::InvalidArgument("missing selector".into()))?;
-        let (_schema, proj) = self.prepare_get_item(req)?;
-
-        let snap = self.store.snapshot()?;
+        let (snap, _schema, proj) = self.prepare_get_item(req)?;
         let view = View::open(&snap, sel)?;
         enforce_split_range_snapshot(&snap, req.table_id, &req.key.pk)?;
         let r_key = keys::row_key(req.table_id, &req.key)?;
@@ -237,9 +235,11 @@ fn scan_branch_lsi(
             let Some(raw) = visible_index_base_row(ctx, &base_key)? else {
                 return Ok(true);
             };
-            let item = match decode_lsi_value(v)? {
-                Some(it) => it,
-                None => ctx.view.decode_row(ctx.snap, ctx.slab, &raw)?,
+            let Some(item) = resolve_lsi_value(&ctx.prepared.schema, lsi, v, || {
+                ctx.view.decode_row(ctx.snap, ctx.slab, &raw).map(Some)
+            })?
+            else {
+                return Ok(true);
             };
             page.accept(
                 TableKey {

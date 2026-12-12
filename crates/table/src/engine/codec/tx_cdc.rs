@@ -173,6 +173,45 @@ fn read_bounded_slice<'a>(
     cur.read_slice(len)
 }
 
+/// Non-owning input to the synchronous CDC encoder.
+pub(crate) struct CdcRecordRef<'a> {
+    pub table_id: TableId,
+    pub partition_id: PartitionId,
+    pub sequence: u64,
+    pub timestamp_ms: u64,
+    pub kind: CdcEventKind,
+    pub key: &'a TableKey,
+    pub old_image: Option<&'a Item>,
+    pub new_image: Option<&'a Item>,
+}
+
+impl<'a> From<&'a TableStreamRecord> for CdcRecordRef<'a> {
+    fn from(rec: &'a TableStreamRecord) -> Self {
+        Self {
+            table_id: rec.table_id,
+            partition_id: rec.partition_id,
+            sequence: rec.sequence,
+            timestamp_ms: rec.timestamp_ms,
+            kind: rec.kind,
+            key: &rec.key,
+            old_image: rec.old_image.as_ref(),
+            new_image: rec.new_image.as_ref(),
+        }
+    }
+}
+
+impl CdcRecordRef<'_> {
+    pub(crate) fn encode_for_write_tx(
+        self,
+        tx: &mut TableWriteTx,
+        max_item_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        encode_inline_or_slab_tx(tx, None, |out| {
+            encode_cdc_record_into_with_limit(self, max_item_bytes, out)
+        })
+    }
+}
+
 /// Serializes a `TableStreamRecord` for `/cdc/<seq>` B+Tree storage, spilling `>= 4 KiB` to `SlabPort`.
 pub fn encode_cdc_for_write_tx(tx: &mut TableWriteTx, rec: &TableStreamRecord) -> Result<Vec<u8>> {
     encode_cdc_for_write_tx_with_limit(tx, rec, MAX_ITEM_BYTES)
@@ -184,9 +223,7 @@ pub fn encode_cdc_for_write_tx_with_limit(
     rec: &TableStreamRecord,
     max_item_bytes: usize,
 ) -> Result<Vec<u8>> {
-    encode_inline_or_slab_tx(tx, None, |out| {
-        encode_cdc_record_into_with_limit(rec, max_item_bytes, out)
-    })
+    CdcRecordRef::from(rec).encode_for_write_tx(tx, max_item_bytes)
 }
 
 /// Reads and decodes a stored `/cdc/<seq>` record from a `volume::Snapshot` + `SlabPort`.
@@ -211,12 +248,12 @@ pub fn decode_cdc_from_snapshot_with_limit(
 /// Binary-encodes a `TableStreamRecord` for `/cdc/<seq>` outbox storage (`GJCD01`).
 pub fn encode_cdc_record(rec: &TableStreamRecord) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(128);
-    encode_cdc_record_into_with_limit(rec, MAX_ITEM_BYTES, &mut out)?;
+    encode_cdc_record_into_with_limit(rec.into(), MAX_ITEM_BYTES, &mut out)?;
     Ok(out)
 }
 
 fn encode_cdc_record_into_with_limit(
-    rec: &TableStreamRecord,
+    rec: CdcRecordRef<'_>,
     max_item_bytes: usize,
     out: &mut Vec<u8>,
 ) -> Result<()> {
@@ -246,8 +283,8 @@ fn encode_cdc_record_into_with_limit(
             out.extend_from_slice(&sk_ord);
         }
     }
-    write_opt_item(out, rec.old_image.as_ref(), max_item_bytes)?;
-    write_opt_item(out, rec.new_image.as_ref(), max_item_bytes)?;
+    write_opt_item(out, rec.old_image, max_item_bytes)?;
+    write_opt_item(out, rec.new_image, max_item_bytes)?;
     Ok(())
 }
 
