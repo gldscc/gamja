@@ -15,7 +15,7 @@ use crate::{
             append_split_snapshot_row, begin_split_snapshot, decode_split_snapshot, row_pk_bounds,
         },
         split_reconcile::{
-            ScopedSlabPin, SplitReconcileWindow, apply_split_seal_transition,
+            ScopedSlabPin, SplitReconcileWindow, SplitWriteBudget, apply_split_seal_transition,
             bind_split_import_fence, can_forward_slab_row_zero_copy, check_split_import_fence,
             check_split_purge_fence, collect_split_purge_batch,
         },
@@ -240,9 +240,7 @@ impl TableEngine {
         })?;
 
         let total = parsed.rows.len();
-        let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
-        let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
-        let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
+        let budget = SplitWriteBudget::new(self.store.limits());
         let mut imported_row_keys = Vec::with_capacity(total);
         for row in &parsed.rows {
             let key = match row {
@@ -296,10 +294,7 @@ impl TableEngine {
                         }
                     }
                     cur += 1;
-                    if cur - idx >= max_batch_rows
-                        || tx.staged_len() >= max_ops
-                        || tx.estimated_tkv1_bytes() >= max_bytes
-                    {
+                    if cur - idx >= budget.max_rows || budget.reached(tx) {
                         break;
                     }
                 }
@@ -428,7 +423,7 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
-        let max_batch_rows = (self.store.limits().write_limit().operations / 12).clamp(1, 64);
+        let budget = SplitWriteBudget::new(self.store.limits());
         let snap = self.store.snapshot()?;
         let split_key = keys::meta_key(table_id, b"split_state")?;
         let snap_fence = snap
@@ -447,7 +442,7 @@ impl TableEngine {
             &req.keep_start_pk,
             req.keep_end_pk.as_deref(),
             req.after_row_key.as_deref(),
-            max_batch_rows,
+            budget.max_rows,
         )?;
         drop(snap);
 
@@ -459,68 +454,24 @@ impl TableEngine {
             });
         }
 
-        let max_ops = (self.store.limits().write_limit().operations / 2).max(16);
-        let max_bytes = (self.store.limits().max_transfer_bytes / 2).max(64 * 1024);
         let now_ms = (self.now_ms)();
         let (purged_in_tx, processed) = self.execute_write_tx(table_id, &ctx, |tx| {
             let fence = load_split_state_tx(tx, table_id)?;
             if !check_split_purge_fence(&fence, req)? {
                 return Ok((0u64, batch.keys.len()));
             }
-            let schema = self.get_table_schema_for_write(tx, table_id)?;
-            let mut count = 0u64;
-            let mut processed = 0usize;
-            for (_, key) in &batch.keys {
-                processed += 1;
-                let Some((old_item, old_bytes)) =
-                    crate::engine::projection::load_row_tx(tx, table_id, key)?
-                else {
-                    continue;
-                };
-                apply_item_transition(
-                    tx,
-                    ItemTransition {
-                        schema: &schema,
-                        partition_id: self.default_partition_id,
-                        key,
-                        old_item: Some(&old_item),
-                        old_logical_bytes: old_bytes,
-                        new_item: None,
-                        preencoded_raw: None,
-                        timestamp_ms: now_ms,
-                        cdc: CdcEmission::Suppress,
-                    },
-                )?;
-                count += 1;
-                if tx.staged_len() >= max_ops || tx.estimated_tkv1_bytes() >= max_bytes {
-                    break;
-                }
-            }
-            Ok((count, processed))
+            self.delete_split_rows_tx(tx, table_id, &batch, &budget, now_ms)
         })?;
         if purged_in_tx > 0 {
             self.bridge.after_commit(&ctx, self.store.generation()?)?;
         }
 
-        if processed < batch.keys.len() {
-            Ok(SplitPurgePage {
-                purged: purged_in_tx,
-                next_cursor: Some(batch.keys[processed - 1].0.clone()),
-                complete: false,
-            })
-        } else if batch.hit_batch_cap {
-            Ok(SplitPurgePage {
-                purged: purged_in_tx,
-                next_cursor: batch.last_scanned,
-                complete: false,
-            })
-        } else {
-            Ok(SplitPurgePage {
-                purged: purged_in_tx,
-                next_cursor: None,
-                complete: true,
-            })
-        }
+        let next_cursor = batch.next_cursor(processed);
+        Ok(SplitPurgePage {
+            purged: purged_in_tx,
+            complete: next_cursor.is_none(),
+            next_cursor,
+        })
     }
 
     /// Drains all out-of-range rows across bounded write-budget continuation pages.
