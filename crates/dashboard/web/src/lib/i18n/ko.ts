@@ -10,6 +10,7 @@ export const ko = {
   'nav.access': '접근 및 인증',
   'nav.buckets': '버킷',
   'nav.tables': '테이블 및 벡터',
+  'nav.rdb': '관계형 DB',
   'nav.files': '파일 공유',
   'nav.registry': '레지스트리',
   'nav.block_volumes': '블록 볼륨',

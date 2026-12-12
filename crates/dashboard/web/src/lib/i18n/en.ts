@@ -8,6 +8,7 @@ export const en = {
   'nav.access': 'Access',
   'nav.buckets': 'Buckets',
   'nav.tables': 'Tables & Vector',
+  'nav.rdb': 'Relational DB',
   'nav.files': 'File shares',
   'nav.registry': 'Registry',
   'nav.block_volumes': 'Block volumes',
