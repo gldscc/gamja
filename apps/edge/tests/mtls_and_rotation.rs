@@ -4,10 +4,9 @@
 mod common;
 
 use std::convert::Infallible;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 
 use bytes::Bytes;
 use gamja_edge::config::{DownstreamTlsMode, EdgeConfig, UpstreamTarget};
@@ -26,7 +25,7 @@ use pki::{CaAuthority, PeerRole};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 
-use common::{RunningDaemon, free_loopback_addr, issue_cert, send_h1_request};
+use common::{H1Client, RunningDaemon, issue_cert, send_h1_request};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
@@ -157,11 +156,9 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         }
     });
 
-    let edge_addr = free_loopback_addr();
-    let probe_addr = free_loopback_addr();
     let mut cfg = EdgeConfig::for_role(EdgeRole::Data);
-    cfg.bind = edge_addr;
-    cfg.metrics_bind = Some(probe_addr);
+    cfg.bind = SocketAddr::from((Ipv4Addr::LOCALHOST, 0));
+    cfg.metrics_bind = Some(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)));
     cfg.downstream_tls = DownstreamTlsMode::Plaintext;
     cfg.upstream_tls = true;
     cfg.drain_timeout_seconds = 0;
@@ -175,6 +172,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         UpstreamTarget::new("nonexistent.invalid:5000", "gamja-gw-registry");
 
     let daemon = RunningDaemon::start(cfg, Some(Arc::clone(&upstream_tls))).await;
+    let probe_addr = daemon.probe_addr.expect("probe addr");
 
     let make_req = || {
         Request::builder()
@@ -189,8 +187,13 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
             .expect("req")
     };
 
+    // Reuse a single downstream HTTP/1.1 keep-alive connection for sequential requests so Pingora
+    // completes `release_http_session` (returning the upstream H2 connection to its idle pool)
+    // before parsing the next request, avoiding any cross-task pool-release handoff race.
+    let mut h1 = H1Client::connect(daemon.addr).await;
+
     // 1. First request: H2+mTLS upstream, Host preserved, spoofed XFF stripped.
-    let r1 = send_h1_request(daemon.addr, make_req()).await;
+    let r1 = h1.send(make_req()).await;
     assert_eq!(r1.status(), StatusCode::OK);
     assert_eq!(
         r1.headers().get("x-http-version"),
@@ -224,7 +227,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     let _ = r1.into_body().collect().await;
 
     // 2. Second request reuses pooled H2+mTLS connection.
-    let r2 = send_h1_request(daemon.addr, make_req()).await;
+    let r2 = h1.send(make_req()).await;
     assert_eq!(r2.status(), StatusCode::OK);
     assert_eq!(r2.headers()["x-conn-id"].to_str().unwrap(), conn_1);
     let _ = r2.into_body().collect().await;
@@ -232,6 +235,7 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     // 2b. ClusterHttpClient on the same slot presents the same enrolled leaf.
     let (peer_fp_1, peer_conn_1) = cluster_client_identity(&upstream_tls, upstream_addr).await;
     assert_eq!(peer_fp_1, model::hex::encode(&edge_fp_1));
+    let gen_1 = upstream_tls.load().generation;
 
     // 3. Torn renewal (new cert with old key) is rejected and keeps the last valid pair active.
     assert!(
@@ -242,7 +246,8 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
         )
         .is_err()
     );
-    let r_torn = send_h1_request(daemon.addr, make_req()).await;
+    assert_eq!(upstream_tls.load().generation, gen_1);
+    let r_torn = h1.send(make_req()).await;
     assert_eq!(r_torn.status(), StatusCode::OK);
     assert_eq!(
         r_torn.headers()["x-client-fp"].to_str().unwrap(),
@@ -251,42 +256,74 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     );
     let _ = r_torn.into_body().collect().await;
 
-    // 4. Complete renewal: the running daemon opens a fresh H2 connection with the new leaf.
+    // 4. Complete renewal: the slot swaps synchronously, so the very next request must open a
+    //    fresh H2 connection with the renewed leaf via `HttpPeer::group_key`.
     renew(
         edge_cert_2.as_bytes(),
         edge_key_2.as_bytes(),
         ca_pem.as_bytes(),
     )
     .expect("renew");
-    let expected_fp_2 = model::hex::encode(&edge_fp_2);
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    let mut rotated_ok = false;
-    while tokio::time::Instant::now() < deadline {
-        let resp = send_h1_request(daemon.addr, make_req()).await;
-        assert_eq!(resp.status(), StatusCode::OK);
-        let fp = resp.headers()["x-client-fp"].to_str().unwrap().to_string();
-        let conn = resp.headers()["x-conn-id"].to_str().unwrap().to_string();
-        let _ = resp.into_body().collect().await;
-        if fp == expected_fp_2 {
-            assert_ne!(
-                conn, conn_1,
-                "rotated identity must open a fresh pooled H2 connection via group_key"
-            );
-            rotated_ok = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let gen_2 = upstream_tls.load().generation;
     assert!(
-        rotated_ok,
-        "daemon did not rotate to the renewed enrolled leaf"
+        gen_2 > gen_1,
+        "renew must advance ClusterTlsSlot generation"
+    );
+    let expected_fp_2 = model::hex::encode(&edge_fp_2);
+    let r_rot = h1.send(make_req()).await;
+    assert_eq!(r_rot.status(), StatusCode::OK);
+    assert_eq!(
+        r_rot.headers()["x-client-fp"].to_str().unwrap(),
+        expected_fp_2,
+        "first request after synchronous renewal must present the new leaf"
+    );
+    let conn_2 = r_rot.headers()["x-conn-id"].to_str().unwrap().to_string();
+    assert_ne!(
+        conn_2, conn_1,
+        "rotated identity must open a fresh pooled H2 connection via group_key"
+    );
+    let _ = r_rot.into_body().collect().await;
+
+    // A follow-up request on the rotated generation reuses the new pooled H2 connection, and
+    // `/metrics` publishes the updated certificate generation.
+    let r_rot_reuse = h1.send(make_req()).await;
+    assert_eq!(r_rot_reuse.status(), StatusCode::OK);
+    assert_eq!(r_rot_reuse.headers()["x-conn-id"].to_str().unwrap(), conn_2);
+    assert_eq!(
+        r_rot_reuse.headers()["x-client-fp"].to_str().unwrap(),
+        expected_fp_2
+    );
+    let _ = r_rot_reuse.into_body().collect().await;
+
+    let metrics_resp = send_h1_request(
+        probe_addr,
+        Request::builder()
+            .method(Method::GET)
+            .uri("/metrics")
+            .header(header::HOST, "localhost")
+            .body(Empty::<Bytes>::new())
+            .expect("metrics req"),
+    )
+    .await;
+    assert_eq!(metrics_resp.status(), StatusCode::OK);
+    let metrics_body = metrics_resp
+        .into_body()
+        .collect()
+        .await
+        .expect("metrics body")
+        .to_bytes();
+    let metrics_text = std::str::from_utf8(&metrics_body).expect("utf8 metrics");
+    assert!(
+        metrics_text.contains(&format!("gamja_edge_upstream_cert_generation {gen_2}\n")),
+        "metrics did not publish rotated cert generation {gen_2}: {metrics_text}"
     );
     // The rotated slot generation also drives ClusterHttpClient's new connections.
     let (peer_fp_2, peer_conn_2) = cluster_client_identity(&upstream_tls, upstream_addr).await;
     assert_eq!(peer_fp_2, expected_fp_2);
     assert_ne!(peer_conn_2, peer_conn_1);
 
-    // 5. Unavailable upstream DNS name returns 502 (no panic) and proxy stays healthy.
+    // 5. Unavailable upstream DNS name returns 502 (whether lookup fails fast or times out) and
+    //    the proxy stays healthy.
     let bad_dns_req = Request::builder()
         .method(Method::GET)
         .uri("/v2/")
@@ -300,6 +337,10 @@ async fn daemon_mtls_h2_pooling_enrolled_rotation_and_dns_error_handling() {
     // Proxy still serves valid S3 requests after DNS error.
     let r_after = send_h1_request(daemon.addr, make_req()).await;
     assert_eq!(r_after.status(), StatusCode::OK);
+    assert_eq!(
+        r_after.headers()["x-client-fp"].to_str().unwrap(),
+        expected_fp_2
+    );
     let _ = r_after.into_body().collect().await;
 
     daemon.stop().expect("daemon stop");

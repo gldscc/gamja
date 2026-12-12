@@ -9,7 +9,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use gamja_edge::config::{EdgeConfig, UpstreamEndpoints, UpstreamTarget};
 use gamja_edge::probes::EdgeMetrics;
-use gamja_edge::{build_proxy_server, serve_with_shutdown};
+use gamja_edge::{build_proxy_server, serve_with_shutdown_on_bound};
 use gateway_kit::http::ClusterTlsSlot;
 use http::{Request, Response, StatusCode};
 use http_body_util::Empty;
@@ -115,16 +115,34 @@ pub fn issue_cert(
     (leaf.cert_pem, kp.key_pem.to_string(), leaf.fingerprint)
 }
 
+pub struct H1Client {
+    sender: hyper::client::conn::http1::SendRequest<Empty<Bytes>>,
+}
+
+impl H1Client {
+    pub async fn connect(addr: SocketAddr) -> Self {
+        let stream = TcpStream::connect(addr).await.expect("connect edge");
+        let io = TokioIo::new(stream);
+        let (sender, conn) = hyper::client::conn::http1::handshake(io)
+            .await
+            .expect("h1 handshake");
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Self { sender }
+    }
+
+    pub async fn send(&mut self, req: Request<Empty<Bytes>>) -> Response<Incoming> {
+        self.sender.ready().await.expect("h1 sender ready");
+        self.sender
+            .send_request(req)
+            .await
+            .expect("send h1 request")
+    }
+}
+
 pub async fn send_h1_request(addr: SocketAddr, req: Request<Empty<Bytes>>) -> Response<Incoming> {
-    let stream = TcpStream::connect(addr).await.expect("connect edge");
-    let io = TokioIo::new(stream);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
-        .await
-        .expect("h1 handshake");
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-    sender.send_request(req).await.expect("send h1 request")
+    H1Client::connect(addr).await.send(req).await
 }
 
 pub async fn send_h2c_request(addr: SocketAddr, req: Request<Empty<Bytes>>) -> Response<Incoming> {
@@ -185,13 +203,17 @@ pub struct RunningDaemon {
 
 impl RunningDaemon {
     pub async fn start(cfg: EdgeConfig, upstream_tls: Option<ClusterTlsSlot>) -> Self {
-        let addr = cfg.bind;
-        let probe_addr = cfg.metrics_bind;
         let shutdown = Arc::new(Notify::new());
         let shutdown_clone = Arc::clone(&shutdown);
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
         let thread = std::thread::spawn(move || {
-            serve_with_shutdown(cfg, upstream_tls, Some(shutdown_clone))
+            serve_with_shutdown_on_bound(cfg, upstream_tls, Some(shutdown_clone), |addr, probe| {
+                let _ = bound_tx.send((addr, probe));
+            })
         });
+        let (addr, probe_addr) = bound_rx
+            .await
+            .expect("daemon exited before binding listener");
         if let Some(probe) = probe_addr {
             wait_for_readyz(probe, StatusCode::OK).await;
         } else {
