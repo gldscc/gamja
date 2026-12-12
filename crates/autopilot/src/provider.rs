@@ -3,7 +3,7 @@
 use crate::{
     config::{AutopilotConfig, LlmProvider},
     policy::ToolDefinition,
-    scrubber::{ScrubReport, scrub_json_value, scrub_outbound},
+    scrubber::{ScrubReport, scrub_json_value_in_place, scrub_outbound},
 };
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
@@ -315,30 +315,18 @@ impl LlmClient {
             return Err(ProviderError::Disabled);
         }
 
-        let mut total_report = ScrubReport::default();
-        let scrubbed_messages: Vec<ChatMessage> = messages
-            .iter()
-            .map(|m| scrub_message(m, &mut total_report))
-            .collect();
-
-        let req_payload = BorrowedChatCompletionRequest {
-            model: tier.model_name(&self.config),
-            messages: &scrubbed_messages,
+        let (final_json, total_report) = prepare_completion(
+            tier.model_name(&self.config),
+            messages,
             tools,
-            tool_choice: (!tools.is_empty()).then_some("auto"),
             response_format,
-        };
-
-        let raw_json =
-            serde_json::to_value(&req_payload).map_err(|e| ProviderError::Decode(e.to_string()))?;
-        let (final_json, pass2_report) = scrub_json_value(&raw_json);
-        total_report.merge(&pass2_report);
-
+        )?;
         let strategy = self.config.provider.strategy();
         let endpoint = strategy.endpoint(&self.config);
         let req = HttpRequest::post(&endpoint)
             .json(&final_json)
             .map_err(|e| ProviderError::Decode(e.to_string()))?;
+        drop(final_json);
         let req = strategy.decorate_request(req, &self.config)?;
 
         let resp = http.send(req).await?;
@@ -352,6 +340,34 @@ impl LlmClient {
             serde_json::from_str(body_text).map_err(|e| ProviderError::Decode(e.to_string()))?;
         Ok((parsed, total_report))
     }
+}
+
+fn prepare_completion(
+    model: &str,
+    messages: &[ChatMessage],
+    tools: &[ToolDefinition],
+    response_format: Option<&ResponseFormat>,
+) -> Result<(serde_json::Value, ScrubReport), ProviderError> {
+    let mut total_report = ScrubReport::default();
+    let scrubbed_messages: Vec<ChatMessage> = messages
+        .iter()
+        .map(|m| scrub_message(m, &mut total_report))
+        .collect();
+
+    let req_payload = BorrowedChatCompletionRequest {
+        model,
+        messages: &scrubbed_messages,
+        tools,
+        tool_choice: (!tools.is_empty()).then_some("auto"),
+        response_format,
+    };
+
+    let mut final_json =
+        serde_json::to_value(&req_payload).map_err(|e| ProviderError::Decode(e.to_string()))?;
+    drop(scrubbed_messages);
+    scrub_json_value_in_place(&mut final_json, &mut total_report);
+
+    Ok((final_json, total_report))
 }
 
 fn scrub_message(msg: &ChatMessage, report: &mut ScrubReport) -> ChatMessage {
@@ -407,5 +423,93 @@ mod error_mapping_tests {
             )),
             ProviderError::Http("invalid HTTP request: invalid header value".into())
         );
+    }
+}
+
+#[cfg(test)]
+mod transcript_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn completion_preserves_wire_bytes_and_counts_across_both_passes() {
+        let message: ChatMessage = serde_json::from_value(json!({
+            "role": "assistant",
+            "content": "a@example.org",
+            "tool_calls": [{
+                "id": "b@example.org",
+                "type": "function",
+                "function": {"name": "stats", "arguments": "{\"owner\":\"c@example.org\"}"}
+            }]
+        }))
+        .unwrap();
+        let tool: ToolDefinition = serde_json::from_value(json!({
+            "type": "function",
+            "function": {
+                "name": "stats", "description": "metrics",
+                "parameters": {"d@example.org": {"token": ["opaque", "", "[REDACTED:SECRET]", null, 7, false, {"name": "public"}]}}
+            }
+        })).unwrap();
+        let (payload, report) = prepare_completion(
+            "model",
+            &[message],
+            &[tool],
+            Some(&ResponseFormat::json_object()),
+        )
+        .unwrap();
+        let expected = json!({
+            "model": "model",
+            "messages": [{
+                "role": "assistant",
+                "content": "[REDACTED:EMAIL]",
+                "tool_calls": [{
+                    "id": "[REDACTED:EMAIL]",
+                    "type": "function",
+                    "function": {"name": "stats", "arguments": "{\"owner\":\"[REDACTED:EMAIL]\"}"}
+                }]
+            }],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "stats", "description": "metrics",
+                    "parameters": {"[REDACTED:EMAIL]": {"token": ["[REDACTED:SECRET]", "", "[REDACTED:SECRET]", null, 7, false, {"name": "public"}]}}
+                }
+            }],
+            "tool_choice": "auto",
+            "response_format": {"type": "json_object"}
+        });
+        assert_eq!(
+            serde_json::to_vec(&payload).unwrap(),
+            serde_json::to_vec(&expected).unwrap()
+        );
+        assert_eq!(report.total_redactions, 5);
+        assert_eq!(report.counts_by_kind["EMAIL"], 4);
+        assert_eq!(report.counts_by_kind["SECRET"], 1);
+    }
+
+    #[test]
+    fn renamed_keys_keep_last_value_and_count_overwritten_secrets() {
+        let mut value = json!({"a@example.org": {"password": "hidden"}, "b@example.org": 2});
+        let mut report = ScrubReport::default();
+        scrub_json_value_in_place(&mut value, &mut report);
+        assert_eq!(value, json!({"[REDACTED:EMAIL]": 2}));
+        assert_eq!(report.total_redactions, 3);
+        assert_eq!(report.counts_by_kind["EMAIL"], 2);
+        assert_eq!(report.counts_by_kind["SECRET"], 1);
+    }
+
+    #[test]
+    fn clean_tool_results_keep_array_and_string_storage() {
+        let mut value = json!({"messages": [{"content": "node up ".repeat(1024)}]});
+        let messages = value["messages"].as_array().unwrap().as_ptr();
+        let content = value["messages"][0]["content"].as_str().unwrap().as_ptr();
+        let mut report = ScrubReport::default();
+        scrub_json_value_in_place(&mut value, &mut report);
+        assert_eq!(value["messages"].as_array().unwrap().as_ptr(), messages);
+        assert_eq!(
+            value["messages"][0]["content"].as_str().unwrap().as_ptr(),
+            content
+        );
+        assert_eq!(report, ScrubReport::default());
     }
 }
