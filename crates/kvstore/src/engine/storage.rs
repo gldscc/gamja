@@ -4,11 +4,10 @@
 use std::collections::BTreeMap;
 
 use contracts::table::{
-    AttributeValue, BatchGetReq, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteTableOps, ConditionExpr, DeleteItemReq, GetItemReq, Item, KeyCondition,
-    MAX_BATCH_GET_ITEMS, MAX_BATCH_WRITE_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS,
-    PutItemReq, QueryReq, QueryResp, ReturnValues, TableId, TableKey, TableRpcRequest,
-    TransactWriteAction, TransactWriteReq, encode_rpc_request, validate_item,
+    AttributeValue, BatchGetReq, BatchGetTableKeys, ConditionExpr, DeleteItemReq, GetItemReq, Item,
+    KeyCondition, MAX_BATCH_GET_ITEMS, MAX_QUERY_LIMIT, MAX_TRANSACT_WRITE_ITEMS, PutItemReq,
+    QueryReq, QueryResp, ReturnValues, TableId, TableKey, TableRpcRequest, TransactWriteAction,
+    TransactWriteReq, encode_rpc_request, validate_item,
 };
 use model::ErrorKind;
 
@@ -286,44 +285,6 @@ impl KvEngine {
         Ok(all)
     }
 
-    /// Preflight all items against `MAX_ITEM_BYTES` (400 KiB) and pack ops into
-    /// frame-bounded `BatchWriteReq` chunks (`<= MAX_BATCH_WRITE_ITEMS` and
-    /// `<= MAX_WIRE_FRAME_BYTES`) BEFORE executing chunk 0. Explicitly retries
-    /// `unprocessed` ops and fails closed if any remain unprocessed.
-    pub(crate) fn batch_write_chunked(&self, ops: Vec<BatchWriteOp>) -> Result<(), RespValue> {
-        if ops.is_empty() {
-            return Ok(());
-        }
-        let chunks = plan_batch_write_chunks(self.table_id, ops)?;
-        for chunk in chunks {
-            let mut pending = chunk;
-            for _attempt in 0..=MAX_UNPROCESSED_RETRIES {
-                let req = BatchWriteReq {
-                    tables: vec![BatchWriteTableOps {
-                        table_id: self.table_id,
-                        ops: pending,
-                    }],
-                };
-                let resp = self.table.batch_write(&req).map_err(map_table_err)?;
-                let mut next_pending = Vec::new();
-                for t in resp.unprocessed {
-                    next_pending.extend(t.ops);
-                }
-                if next_pending.is_empty() {
-                    pending = Vec::new();
-                    break;
-                }
-                pending = next_pending;
-            }
-            if !pending.is_empty() {
-                return Err(RespValue::error(
-                    "ERR incomplete batch write: unprocessed items remain",
-                ));
-            }
-        }
-        Ok(())
-    }
-
     /// Execute an atomic `TransactWriteReq` with preflight item & frame size validation.
     pub(crate) fn transact_write_cond(
         &self,
@@ -430,35 +391,6 @@ fn map_write_err(err: model::Error) -> WriteErr {
     } else {
         WriteErr::Fatal(map_table_err(err))
     }
-}
-
-fn plan_batch_write_chunks(
-    table_id: TableId,
-    ops: Vec<BatchWriteOp>,
-) -> Result<Vec<Vec<BatchWriteOp>>, RespValue> {
-    for op in &ops {
-        if let BatchWriteOp::Put(item) = op {
-            preflight_item(item)?;
-        }
-    }
-    plan_chunks(ops.into_iter(), MAX_BATCH_WRITE_ITEMS, |ops, _| {
-        check_batch(table_id, ops)
-    })
-}
-
-fn check_batch(
-    table_id: TableId,
-    ops: Vec<BatchWriteOp>,
-) -> (Vec<BatchWriteOp>, Result<(), RespValue>) {
-    let rpc = TableRpcRequest::BatchWrite(BatchWriteReq {
-        tables: vec![BatchWriteTableOps { table_id, ops }],
-    });
-    let result = preflight_rpc(&rpc);
-    let TableRpcRequest::BatchWrite(mut req) = rpc else {
-        unreachable!()
-    };
-    let table = req.tables.remove(0);
-    (table.ops, result)
 }
 
 fn plan_fenced_deletes(
