@@ -15,9 +15,7 @@ use super::{
     cascade::CascadeStats,
     list::PostingList,
     loader::PostingListLoader,
-    search::{
-        SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_spfresh_with_cascade,
-    },
+    search::{ProbePlan, SearchHit, SearchParams, SearchScratch, SpfreshSearchCtx, search_planned},
 };
 use crate::{Error, Result};
 
@@ -69,9 +67,7 @@ type BatchItemResult = Result<(Vec<SearchHit>, usize, CascadeStats)>;
 
 struct PendingRequest {
     ticket: u64,
-    query: Vec<f32>,
-    params: SearchParams,
-    candidate_lists: Option<Vec<PostingListId>>,
+    plan: Result<super::search::QueuedPlan>,
     allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
 }
 
@@ -186,6 +182,38 @@ impl MicroBatchFusion {
         L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
         R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
     {
+        self.schedule(ctx.dir, ctx.plan(), allow_id, load_list, rerank_fetch)
+    }
+
+    /// Schedule an already validated query without rescoring its centroids.
+    pub fn search_planned<L, R>(
+        &self,
+        plan: ProbePlan<'_>,
+        allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
+        load_list: L,
+        rerank_fetch: R,
+    ) -> BatchItemResult
+    where
+        L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+        R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
+    {
+        self.schedule(plan.ctx.dir, Ok(plan), allow_id, load_list, rerank_fetch)
+    }
+
+    // Keep validation failures in the queue so every member of a failed
+    // fused batch receives the same error and the slot is released normally.
+    fn schedule<L, R>(
+        &self,
+        dir: &CentroidDirectory,
+        plan: Result<ProbePlan<'_>>,
+        allow_id: Option<Arc<dyn Fn(u64) -> bool + Send + Sync>>,
+        load_list: L,
+        rerank_fetch: R,
+    ) -> BatchItemResult
+    where
+        L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
+        R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
+    {
         let mut guard = self.state.lock();
         if !guard.in_flight && guard.waiting.is_empty() {
             guard.in_flight = true;
@@ -199,8 +227,8 @@ impl MicroBatchFusion {
                 active: true,
             };
             let mut scratch = SearchScratch::new();
-            return search_spfresh_with_cascade(
-                ctx,
+            return search_planned(
+                plan?,
                 |id| allow_id.as_ref().is_none_or(|f| f(id)),
                 load_list,
                 rerank_fetch,
@@ -213,9 +241,7 @@ impl MicroBatchFusion {
         guard.stats.total_queries += 1;
         guard.waiting.push_back(PendingRequest {
             ticket,
-            query: ctx.query.to_vec(),
-            params: ctx.params,
-            candidate_lists: ctx.candidate_lists.map(|s| s.to_vec()),
+            plan: plan.map(Into::into),
             allow_id,
         });
         self.cv.notify_all();
@@ -259,7 +285,7 @@ impl MicroBatchFusion {
                     cv: &self.cv,
                     active: true,
                 };
-                let batch_res = execute_batch(ctx.dir, &batch, load_list, rerank_fetch);
+                let batch_res = execute_batch(dir, &batch, load_list, rerank_fetch);
                 let mut guard = self.state.lock();
                 let leader_res = match batch_res {
                     Ok(mut items) => {
@@ -274,9 +300,7 @@ impl MicroBatchFusion {
                     }
                     Err(err) => {
                         for req in &batch[1..] {
-                            guard
-                                .completed
-                                .insert(req.ticket, Err(clone_error_lossy(&err)));
+                            guard.completed.insert(req.ticket, Err(err.duplicate()));
                         }
                         Err(err)
                     }
@@ -301,34 +325,20 @@ where
     L: FnMut(PostingListId) -> Result<Arc<PostingList>>,
     R: FnMut(&[(PostingListId, usize, u64)], &mut [f32]) -> Result<()>,
 {
-    let filters: Vec<Option<&(dyn Fn(u64) -> bool + Sync)>> = batch
+    let plans = batch
         .iter()
         .map(|req| {
-            req.allow_id
-                .as_ref()
-                .map(|arc| arc.as_ref() as &(dyn Fn(u64) -> bool + Sync))
+            let plan = req.plan.as_ref().map_err(Error::duplicate)?.bind(dir)?;
+            Ok(super::batch::PlannedQuery {
+                plan,
+                allow_id: req
+                    .allow_id
+                    .as_deref()
+                    .map(|f| f as &(dyn Fn(u64) -> bool + Sync)),
+            })
         })
-        .collect();
-    let queries: Vec<BatchQuery<'_>> = batch
-        .iter()
-        .zip(filters.iter())
-        .map(|(req, &allow_id)| BatchQuery {
-            query: &req.query,
-            params: req.params,
-            candidate_lists: req.candidate_lists.as_deref(),
-            allow_id,
-        })
-        .collect();
-    search_spfresh_batch_with_rerank(dir, &queries, load_list, rerank_fetch)
-}
-
-fn clone_error_lossy(err: &Error) -> Error {
-    match err {
-        Error::Backend(inner) => {
-            Error::Corruption(format!("micro-batch backend error: {inner}").into())
-        }
-        _ => err.duplicate(),
-    }
+        .collect::<Result<Vec<_>>>()?;
+    super::batch::execute_plans(dir, plans, load_list, rerank_fetch)
 }
 
 #[cfg(test)]
@@ -429,13 +439,58 @@ mod tests {
         );
     }
 
-    fn run_queued_searches(fusion: &MicroBatchFusion, queries: &[&[f32]]) -> Vec<BatchItemResult> {
-        let dir = CentroidDirectory::new(SpfreshConfig::new(
+    #[test]
+    fn fused_backend_failure_preserves_kind_and_message_for_every_request() {
+        let fusion = MicroBatchFusion::new(MicroBatchConfig {
+            max_batch_size: 3,
+            batch_window_us: 0,
+        })
+        .unwrap();
+        let mut dir = empty_directory();
+        dir.entries.push(crate::spfresh::DirEntry {
+            list_id: 73,
+            version: 1,
+            count: 1,
+            centroid: QUERY.to_vec(),
+        });
+        dir.next_list_id = 74;
+        let results = run_queued(&fusion, &[QUERY; 3], &dir, |id| {
+            Err(Error::backend_message(format!(
+                "archive shard {id} unavailable"
+            )))
+        });
+
+        assert_eq!(fusion.stats().fused_batches, 1);
+        assert_eq!(fusion.stats().fused_queries, 3);
+        for result in results {
+            let Err(Error::Backend(source)) = result else {
+                panic!("expected backend failure, got {result:?}");
+            };
+            assert_eq!(source.to_string(), "archive shard 73 unavailable");
+        }
+    }
+
+    fn empty_directory() -> CentroidDirectory {
+        CentroidDirectory::new(SpfreshConfig::new(
             QUERY.len(),
             DistanceMetric::L2,
             QuantizerKind::RaBitQ4,
         ))
-        .unwrap();
+        .unwrap()
+    }
+
+    fn run_queued_searches(fusion: &MicroBatchFusion, queries: &[&[f32]]) -> Vec<BatchItemResult> {
+        run_queued(fusion, queries, &empty_directory(), |_| {
+            panic!("empty directory should not load a posting list")
+        })
+    }
+
+    fn run_queued(
+        fusion: &MicroBatchFusion,
+        queries: &[&[f32]],
+        dir: &CentroidDirectory,
+        load_list: impl Fn(PostingListId) -> Result<Arc<PostingList>> + Sync,
+    ) -> Vec<BatchItemResult> {
         std::thread::scope(|scope| {
             // Hold the execution slot until every request has joined the queue in order.
             fusion.state.lock().in_flight = true;
@@ -446,11 +501,9 @@ mod tests {
             };
             let mut handles = Vec::new();
             for (index, &query) in queries.iter().enumerate() {
-                let dir = &dir;
+                let loader = &load_list;
                 handles.push(scope.spawn(move || {
-                    fusion.search(dir, query, SearchParams::new(1, 1), None, |_| {
-                        panic!("empty directory should not load a posting list")
-                    })
+                    fusion.search(dir, query, SearchParams::new(1, 1), None, loader)
                 }));
 
                 let mut state = fusion.state.lock();

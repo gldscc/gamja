@@ -84,3 +84,154 @@ async fn authority_live_external_auth_reload_and_saml_xml_validation() -> Result
     assert!(!disc.ok && disc.error.is_some());
     Ok(())
 }
+
+const REDIRECT: &str = "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-Redirect";
+
+fn metadata(services: &str) -> String {
+    let cert = common::TestSaml::new()
+        .cert_pem
+        .lines()
+        .nth(1)
+        .unwrap()
+        .to_owned();
+    format!(
+        r#"<EntityDescriptor xmlns="urn:oasis:names:tc:SAML:2.0:metadata" entityID="urn:quartz:directory">
+    <IDPSSODescriptor protocolSupportEnumeration="urn:oasis:names:tc:SAML:2.0:protocol">
+    <KeyDescriptor use="signing"><KeyInfo xmlns="http://www.w3.org/2000/09/xmldsig#"><X509Data><X509Certificate>{cert}</X509Certificate></X509Data></KeyInfo></KeyDescriptor>
+    {services}</IDPSSODescriptor></EntityDescriptor>"#
+    )
+}
+
+#[test]
+fn redirect_requires_exact_binding_and_valid_first_location() {
+    for binding in [
+        "",
+        "urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST",
+        "HTTP-Redirect",
+        &format!("x{REDIRECT}"),
+        &format!("{REDIRECT}/"),
+    ] {
+        let xml = metadata(&format!(
+            r#"<SingleSignOnService Binding="{binding}" Location="https://quartz.example/sso"/>"#
+        ));
+        let err = parse_saml_idp_metadata_xml(&xml, None, false).unwrap_err();
+        assert!(err.to_string().contains("HTTP-Redirect binding"));
+    }
+    for location in [
+        "",
+        "relative",
+        "https:quartz.example",
+        "https://quartz.example/?bad=%GG",
+        "https://quartz.example/#fragment",
+        "https://quartz.example/?%53AMLRequest=bad",
+    ] {
+        let xml = metadata(&format!(
+            r#"<SingleSignOnService Binding="{REDIRECT}" Location="{location}"/>
+        <SingleSignOnService Binding="{REDIRECT}" Location="https://quartz.example/other"/>"#
+        ));
+        assert!(parse_saml_idp_metadata_xml(&xml, None, false).is_err());
+    }
+}
+
+#[tokio::test]
+async fn redirect_round_trips_after_reload_and_rejects_reserved_names() -> Result<()> {
+    let xml = metadata(&format!(
+        r#"<SingleSignOnService Binding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" Location="https://quartz.example/post"/>
+    <SingleSignOnService Binding="{REDIRECT}" Location="https://quartz.example/start?tenant=a%2Bb&amp;zone=n"/>
+    <SingleSignOnService Binding="{REDIRECT}" Location="https://quartz.example/later"/>"#
+    ));
+    let cfg = parse_saml_idp_metadata_xml(&xml, Some("urn:quartz:雪&ice".into()), false)?;
+    let mut wire = serde_json::to_value(&cfg).unwrap();
+    assert_eq!(wire["request_binding"], REDIRECT);
+    wire["request_binding"] = "HTTP-POST".into();
+    assert!(serde_json::from_value::<auth::SamlConfig>(wire.clone()).is_err());
+    wire.as_object_mut().unwrap().remove("request_binding");
+    let direct: auth::SamlConfig = serde_json::from_value(wire).unwrap();
+    assert_eq!(direct, cfg);
+    let authority = Authority::new(
+        mem_tables(),
+        loopback_cfg("http://127.0.0.1:39000", Some("reload-test-pass-123")),
+    )
+    .await?;
+    let mut next = (*authority.active_external_auth()).clone();
+    next.saml = Some(cfg.clone());
+    authority.reload_external_auth(next.clone()).await?;
+    assert_eq!(authority.redacted_snapshot().saml.unwrap().core, cfg.core);
+    for key in [
+        "SAMLRequest",
+        "SAMLResponse",
+        "RelayState",
+        "SigAlg",
+        "Signature",
+        "SAMLEncoding",
+        "%52elayState",
+    ] {
+        next.saml.as_mut().unwrap().core.sso_url =
+            format!("https://quartz.example/start?tenant=a&{key}=x");
+        assert!(authority.reload_external_auth(next.clone()).await.is_err());
+    }
+    let start = authority.saml_start().await?;
+    let url = url::Url::parse(&start.authorization_url).unwrap();
+    let query = url
+        .query()
+        .unwrap()
+        .strip_prefix("tenant=a%2Bb&zone=n&")
+        .unwrap();
+    let fields: Vec<_> = url.query_pairs().skip(2).collect();
+    assert_eq!(fields.len(), 2);
+    assert_eq!(fields[0].0, "SAMLRequest");
+    assert_eq!(fields[1].0, "RelayState");
+    let state = &fields[1].1;
+    assert!(!state.is_empty());
+    let request = common::decode_redirect_request(&fields[0].1);
+    let instant = request
+        .split_once("IssueInstant=\"")
+        .unwrap()
+        .1
+        .split('"')
+        .next()
+        .unwrap();
+    assert_eq!(
+        request,
+        format!(
+            r#"<samlp:AuthnRequest xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion" ID="_{state}" Version="2.0" IssueInstant="{instant}" Destination="https://quartz.example/start?tenant=a%2Bb&amp;zone=n" ProtocolBinding="urn:oasis:names:tc:SAML:2.0:bindings:HTTP-POST" AssertionConsumerServiceURL="http://127.0.0.1:39000/auth/saml/acs"><saml:Issuer>urn:quartz:雪&amp;ice</saml:Issuer></samlp:AuthnRequest>"#
+        )
+    );
+    verify_redirect_signature_fixture(query, &fields[0].1, state);
+    Ok(())
+}
+
+// The SP advertises unsigned requests. A test signer covers only the binding
+// query bytes, independently reconstructed from the decoded fields.
+fn verify_redirect_signature_fixture(query: &str, request: &str, state: &str) {
+    use model::encoding::uri_encode;
+    use ring::{
+        rand::SystemRandom,
+        signature::{self, KeyPair},
+    };
+    let rng = SystemRandom::new();
+    let alg = &signature::ECDSA_P256_SHA256_FIXED_SIGNING;
+    let pkcs8 = signature::EcdsaKeyPair::generate_pkcs8(alg, &rng).unwrap();
+    let key = signature::EcdsaKeyPair::from_pkcs8(alg, pkcs8.as_ref(), &rng).unwrap();
+    let sig_alg = uri_encode(b"http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256");
+    let signed = format!("{query}&SigAlg={sig_alg}");
+    let signature = key.sign(&rng, signed.as_bytes()).unwrap();
+    let verifier =
+        signature::UnparsedPublicKey::new(&signature::ECDSA_P256_SHA256_FIXED, key.public_key());
+    let canonical = format!(
+        "SAMLRequest={}&RelayState={}&SigAlg={sig_alg}",
+        uri_encode(request.as_bytes()),
+        uri_encode(state.as_bytes())
+    );
+    verifier
+        .verify(canonical.as_bytes(), signature.as_ref())
+        .unwrap();
+    assert!(
+        verifier
+            .verify(
+                canonical.replace("RelayState=", "RelayState=x").as_bytes(),
+                signature.as_ref()
+            )
+            .is_err()
+    );
+}

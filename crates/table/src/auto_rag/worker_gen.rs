@@ -469,6 +469,14 @@ impl AutoRagWorker {
                     break;
                 }
                 self.engine.commit_auto_rag_tx(|tx| {
+                    if prefix.starts_with(contracts::auto_rag::AUTO_RAG_DLQ_PREFIX) {
+                        let snap = tx.snapshot_ref().ok_or_else(|| {
+                            Error::backend_message("auto-rag snapshot unavailable")
+                        })?;
+                        let mut stats = load_stats_snap(snap, policy_id)?;
+                        remove_dlq_entries(&mut stats, batch.len() as u64);
+                        tx.put_auto_rag_kv(&stats_key(policy_id), encode_stats_inline(&stats)?)?;
+                    }
                     for (k, raw_opt) in &batch {
                         release_slab_blob_tx(tx, raw_opt.as_deref())?;
                         tx.delete_auto_rag_kv(k)?;
@@ -494,7 +502,7 @@ impl AutoRagWorker {
         policy: &AutoRagPolicy,
         event: &AutoRagObjectEvent,
         outcome: &ExecutedOutcome,
-        clear_dlq: Option<&[u8]>,
+        clear_dlq: Option<(&[u8], &[u8])>,
         generation: u64,
         repaired_key: Option<&[u8]>,
     ) -> Result<()> {
@@ -539,9 +547,13 @@ impl AutoRagWorker {
                     }
                 }
             }
-            if let Some(dlq_k) = clear_dlq {
-                let old_dlq = tx.get(dlq_k)?;
-                release_slab_blob_tx(tx, old_dlq.as_deref())?;
+            if let Some((dlq_k, expected)) = clear_dlq {
+                if !tx.value_equals(dlq_k, expected)? {
+                    return Err(Error::Conflict(
+                        "Auto-RAG DLQ changed during recovery".into(),
+                    ));
+                }
+                release_slab_blob_tx(tx, Some(expected))?;
                 tx.delete_auto_rag_kv(dlq_k)?;
             }
             // Clear the marker only with the repaired manifest. Serving dispatch
@@ -568,13 +580,17 @@ impl AutoRagWorker {
             }
             stats.last_sync_ms = sync_ms;
             if clear_dlq.is_some() {
-                stats.dlq_count = stats.dlq_count.saturating_sub(1);
-                if stats.dlq_count == 0 {
-                    stats.last_error = None;
-                }
+                remove_dlq_entries(&mut stats, 1);
             }
             let encoded_stats = encode_stats_inline(&stats)?;
             tx.put_auto_rag_kv(&skey, encoded_stats)
         })
+    }
+}
+
+fn remove_dlq_entries(stats: &mut contracts::auto_rag::AutoRagStats, count: u64) {
+    stats.dlq_count = stats.dlq_count.saturating_sub(count);
+    if stats.dlq_count == 0 {
+        stats.last_error = None;
     }
 }
