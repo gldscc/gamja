@@ -78,6 +78,7 @@ impl MicroStoreTableRouter {
         &self,
         spec: &TableSpec,
         generation: &TableGeneration,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
         spec.validate()?;
         generation.validate()?;
@@ -88,7 +89,7 @@ impl MicroStoreTableRouter {
         if schema.incarnation == 0 {
             schema.incarnation = allocate_table_incarnation();
         }
-        self.install_table_with_generation(&schema, Some(generation))?;
+        self.install_table_with_generation(&schema, Some((generation, clock)))?;
         Ok(schema)
     }
 
@@ -126,37 +127,21 @@ impl MicroStoreTableRouter {
             .get_table_generation(table_id)
     }
 
-    /// Inspect the commit stamp on the pinned owner when health routing rejects it.
-    /// Only an already-open engine can supply evidence. Its snapshot admission still
-    /// rejects a fenced store, and the runtime is never used here to serve table data.
-    pub(crate) fn inspect_generation_binding(&self, table_id: TableId) -> Option<TableGeneration> {
-        let key = table_id.0.to_be_bytes();
-        if !self.router.is_key_pinned(&key) {
-            return None;
-        }
-        let shard = self.router.shard_for_key(&key);
-        let engine = self.engines.lock().get(&shard.shard_id).cloned()?;
-        engine
-            .engine()
-            .get_table_generation(table_id)
-            .ok()
-            .flatten()
-    }
-
     /// Atomically CAS-swaps the active generation `TableId` bound to `name` on `main`
     /// and persists `activated_at_ms` in the same committed binding write.
+    /// Cross-shard callers complete source cleanup with [`Self::finish_generation_swap`].
     pub fn swap_table_name_binding(
         &self,
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
-        activated_at_ms: u64,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
         expected_old_id.validate()?;
         new_id.validate()?;
         let _ddl = self.ddl_lock.lock();
         let current = self.lookup_local_schema_by_name(name)?;
-        if current.id != expected_old_id {
+        if current.id != expected_old_id && current.id != new_id {
             return Err(Error::Conflict(
                 format!(
                     "table '{}' generation swap CAS mismatch: expected {}, actual {}",
@@ -169,24 +154,44 @@ impl MicroStoreTableRouter {
         }
         let old_shard = self.shard_for_table(expected_old_id)?;
         let new_shard = self.shard_for_table(new_id)?;
-        let swapped = if old_shard.shard_id == new_shard.shard_id {
-            let eng = self.resolve_shard_engine(&new_shard)?;
-            eng.engine()
-                .swap_table_name_binding(name, expected_old_id, new_id, activated_at_ms)?
-        } else {
-            let new_eng = self.resolve_shard_engine(&new_shard)?;
-            let old_eng = self.resolve_shard_engine(&old_shard)?;
-            let swapped =
-                new_eng
-                    .engine()
-                    .bind_table_name_for_generation(name, new_id, activated_at_ms)?;
-            let _ = old_eng
+        let swapped = if current.id == new_id {
+            current
+        } else if old_shard.shard_id == new_shard.shard_id {
+            self.resolve_shard_engine(&new_shard)?
                 .engine()
-                .unbind_table_name_if(name, expected_old_id)?;
-            swapped
+                .swap_table_name_binding(name, expected_old_id, new_id, clock)?
+        } else {
+            self.resolve_shard_engine(&new_shard)?
+                .engine()
+                .bind_table_name_for_generation(name, new_id, clock)?
         };
         self.cache_local_name(&swapped);
         Ok(swapped)
+    }
+
+    /// Recover the source-shard cleanup of a committed cross-shard binding.
+    pub(crate) fn finish_generation_swap(
+        &self,
+        name: &TableName,
+        old: TableId,
+        new: TableId,
+    ) -> Result<()> {
+        let _ddl = self.ddl_lock.lock();
+        let old_shard = self.shard_for_table(old)?;
+        let new_shard = self.shard_for_table(new)?;
+        let bound = self
+            .resolve_shard_engine(&new_shard)?
+            .get_table_schema_by_name(name)?;
+        if bound.id != new {
+            return Err(Error::conflict("generation destination binding changed"));
+        }
+        if old_shard.shard_id != new_shard.shard_id {
+            self.resolve_shard_engine(&old_shard)?
+                .engine()
+                .unbind_table_name_if(name, old)?;
+        }
+        self.cache_local_name(&bound);
+        Ok(())
     }
 
     /// Drops an unbound (staging or retired) hidden generation table without disturbing the

@@ -11,6 +11,8 @@ mod cold_runtime;
 mod ddl;
 mod ddl_generation;
 pub mod gc_roots;
+#[cfg(test)]
+mod history_backfill_tests;
 pub mod hybrid;
 pub mod hybrid_search;
 mod metrics;
@@ -83,6 +85,7 @@ pub struct TableEngine {
     pub(crate) cdc_reclaim_cursors: Arc<model::cache::ShardedCache<TableId, (u64, u64, u64)>>,
     pub(crate) write_coordinator: Arc<write_tx::combiner::TableWriteCoordinator>,
     ops: Arc<CowMap<TableId, Arc<AtomicTableOps>>>,
+    history_backfill_error: Arc<Mutex<Option<Arc<model::Error>>>>,
     ensure_lock: Arc<Mutex<()>>,
     schema_catalog: SchemaCatalog,
     vector_registry: VectorIndexRegistry,
@@ -170,6 +173,7 @@ impl TableEngine {
             cdc_reclaim_cursors: Arc::new(model::cache::ShardedCache::new(4096)),
             write_coordinator: Arc::new(write_tx::combiner::TableWriteCoordinator::new()),
             ops: Arc::new(CowMap::new()),
+            history_backfill_error: Arc::default(),
             ensure_lock: Arc::new(Mutex::new(())),
             schema_catalog,
             vector_registry,
@@ -181,7 +185,9 @@ impl TableEngine {
             #[cfg(test)]
             spfresh_indexes,
         };
-        let _ = engine.backfill_branch_history_index_if_needed();
+        if let Err(error) = engine.backfill_branch_history_index_if_needed() {
+            *engine.history_backfill_error.lock() = Some(Arc::new(error));
+        }
         engine
     }
 

@@ -135,6 +135,11 @@ impl HotSparseBuckets {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static SPARSE_LENGTH_SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) struct CachedSparseIndex {
     pub version: u64,
     pub metric: SparseMetric,
@@ -323,13 +328,18 @@ impl TableEngine {
             load_cold_sparse_manifest_snap(snap, self.slab_port().as_ref(), table_id, sidx_id)?
                 .map(Arc::new);
         let mut doc_lens = DocLenTable::new();
-        let sdoc_prefix = keys::sparse_doc_prefix(table_id, sidx_id)?;
-        scan_snapshot_prefix(snap, &sdoc_prefix, None, true, |k, v| {
-            let doc_id = keys::decode_sparse_doc_id(table_id, sidx_id, k)?;
-            let rec = SparseDocRecord::decode(v)?;
-            doc_lens.insert(u64::from(doc_id), rec.doc_len.max(1));
-            Ok(true)
-        })?;
+        // Dot scoring only consumes posting weights. Keep document reads exclusive to BM25.
+        if matches!(spec.metric, SparseMetric::Bm25 { .. }) {
+            #[cfg(test)]
+            SPARSE_LENGTH_SCANS.set(SPARSE_LENGTH_SCANS.get() + 1);
+            let sdoc_prefix = keys::sparse_doc_prefix(table_id, sidx_id)?;
+            scan_snapshot_prefix(snap, &sdoc_prefix, None, true, |k, v| {
+                let doc_id = keys::decode_sparse_doc_id(table_id, sidx_id, k)?;
+                let rec = SparseDocRecord::decode(v)?;
+                doc_lens.insert(u64::from(doc_id), rec.doc_len.max(1));
+                Ok(true)
+            })?;
+        }
 
         let opened = Arc::new(CachedSparseIndex {
             version: meta.version,

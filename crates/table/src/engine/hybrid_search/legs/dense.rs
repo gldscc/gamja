@@ -9,20 +9,23 @@ use crate::{
     keys,
 };
 use contracts::table::{TableKey, VectorIndexSpec};
-use model::Result;
-use std::{collections::HashMap, sync::Arc};
+use model::{Error, Result};
+use std::{
+    collections::{BinaryHeap, HashMap},
+    sync::Arc,
+};
 use vector::{
     DistanceMetric, DistanceMetricExt,
     spfresh::{PostingListId, VectorRecordId},
 };
 
-pub(super) struct DenseLegInput<'a> {
-    pub(super) spec: &'a VectorIndexSpec,
-    pub(super) query: &'a [f32],
-    pub(super) leg_k: usize,
-    pub(super) nprobe: Option<usize>,
-    pub(super) oversample: usize,
-    pub(super) needs_doc_ids: bool,
+pub(in crate::engine::hybrid_search) struct DenseLegInput<'a> {
+    pub(in crate::engine::hybrid_search) spec: &'a VectorIndexSpec,
+    pub(in crate::engine::hybrid_search) query: &'a [f32],
+    pub(in crate::engine::hybrid_search) leg_k: usize,
+    pub(in crate::engine::hybrid_search) nprobe: Option<usize>,
+    pub(in crate::engine::hybrid_search) oversample: usize,
+    pub(in crate::engine::hybrid_search) needs_doc_ids: bool,
 }
 
 struct DensePrefilterInput<'a> {
@@ -33,7 +36,7 @@ struct DensePrefilterInput<'a> {
     cap: usize,
 }
 
-pub(super) fn run_dense_leg(
+pub(in crate::engine::hybrid_search) fn run_dense_leg(
     ctx: &LegExecCtx<'_>,
     input: DenseLegInput<'_>,
     filter: &FilterStage,
@@ -149,75 +152,144 @@ fn score_dense_prefilter_exact(
         .engine
         .vec_delta_tracker(ctx.table_id, vidx_id)
         .is_clean_empty_at(ctx.snap.generation());
-    let mut scored: Vec<(u64, f32)> = Vec::with_capacity(input.matched_ids.len());
-    let mut spfresh_pending: Vec<(u64, PostingListId, VectorRecordId)> = if spfresh_opt.is_some() {
-        Vec::with_capacity(input.matched_ids.len())
-    } else {
-        Vec::new()
-    };
-
-    let cached_keys: Vec<Option<TableKey>> = {
-        let p_guard = input.p_cache.state.read();
-        input
-            .matched_ids
-            .iter()
-            .map(|doc_id| p_guard.doc_to_key.get(doc_id).cloned())
-            .collect()
-    };
-    for (&doc_id, cached_key) in input.matched_ids.iter().zip(cached_keys) {
-        let key = match cached_key {
-            Some(k) => k,
-            None => match resolve_doc_key_from_snap(ctx.snap, ctx.table_id, doc_id)? {
-                Some(k) => k,
-                None => continue,
-            },
+    let batch_size = exact_batch_size(dim)?;
+    let mut scored = BestDistances::new(input.cap.min(input.matched_ids.len()));
+    let mut spfresh_pending = Vec::new();
+    for batch in input.matched_ids.chunks(batch_size) {
+        spfresh_pending.clear();
+        let cached_keys: Vec<Option<TableKey>> = {
+            let p_guard = input.p_cache.state.read();
+            batch
+                .iter()
+                .map(|doc_id| p_guard.doc_to_key.get(doc_id).cloned())
+                .collect()
         };
-        if check_visibility
-            && !snapshot_row_is_visible(ctx.snap, &keys::row_key(ctx.table_id, &key)?)?
-        {
-            continue;
-        }
-        if check_vec_delta {
-            let vd_key = keys::vec_delta_key(ctx.table_id, vidx_id, &key)?;
-            if let Some(present) = ctx.snap.get_with(&vd_key, |raw_vd| {
-                decode_vec_delta_into(raw_vd, dim, vec_buf)
-            })? {
-                if present {
-                    scored.push((u64::from(doc_id), metric.distance(input.query, vec_buf)));
-                }
+        for (&doc_id, cached_key) in batch.iter().zip(cached_keys) {
+            let key = match cached_key {
+                Some(k) => k,
+                None => match resolve_doc_key_from_snap(ctx.snap, ctx.table_id, doc_id)? {
+                    Some(k) => k,
+                    None => continue,
+                },
+            };
+            if check_visibility
+                && !snapshot_row_is_visible(ctx.snap, &keys::row_key(ctx.table_id, &key)?)?
+            {
                 continue;
             }
-        }
-        if spfresh_opt.is_some() {
-            let comp_key = key.encode_composite_key()?;
-            let map_key = keys::spfresh_map_key(ctx.table_id, vidx_id, &comp_key)?;
-            if let Some(entry) = ctx.snap.get_with(&map_key, SpfreshMapEntry::decode)? {
-                spfresh_pending.push((u64::from(doc_id), entry.list_id, entry.record_id));
+            if check_vec_delta {
+                let vd_key = keys::vec_delta_key(ctx.table_id, vidx_id, &key)?;
+                if let Some(present) = ctx.snap.get_with(&vd_key, |raw_vd| {
+                    decode_vec_delta_into(raw_vd, dim, vec_buf)
+                })? {
+                    if present {
+                        scored.offer(doc_id.into(), metric.distance(input.query, vec_buf));
+                    }
+                    continue;
+                }
+            }
+            if spfresh_opt.is_some() {
+                let comp_key = key.encode_composite_key()?;
+                let map_key = keys::spfresh_map_key(ctx.table_id, vidx_id, &comp_key)?;
+                if let Some(entry) = ctx.snap.get_with(&map_key, SpfreshMapEntry::decode)? {
+                    spfresh_pending.push((u64::from(doc_id), entry.list_id, entry.record_id));
+                }
             }
         }
-    }
 
-    if !spfresh_pending.is_empty()
-        && let Some(cached) = spfresh_opt.as_ref()
-    {
-        score_spfresh_pending(
-            ctx,
-            cached,
-            SpfreshPendingSpec {
-                vidx_id,
-                dim,
-                metric,
-                query: input.query,
-            },
-            &mut spfresh_pending,
-            &mut scored,
-        )?;
+        if !spfresh_pending.is_empty()
+            && let Some(cached) = spfresh_opt.as_ref()
+        {
+            score_spfresh_pending(
+                ctx,
+                cached,
+                SpfreshPendingSpec {
+                    vidx_id,
+                    dim,
+                    metric,
+                    query: input.query,
+                },
+                &mut spfresh_pending,
+                &mut scored,
+            )?;
+        }
     }
-
-    scored.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    scored.truncate(input.cap);
-    Ok(scored)
+    Ok(scored
+        .heap
+        .into_sorted_vec()
+        .into_iter()
+        .map(|hit| (hit.doc, hit.distance))
+        .collect())
 }
+
+// Bound key clones and pinned lists even for very short vectors.
+const MAX_BATCH_IDS: usize = 256;
+const RAW_BATCH_BYTES: usize = 1024 * 1024;
+
+fn exact_batch_size(dim: usize) -> Result<usize> {
+    (RAW_BATCH_BYTES / size_of::<f32>())
+        .checked_div(dim)
+        .filter(|&count| count > 0)
+        .map(|count| count.min(MAX_BATCH_IDS))
+        .ok_or_else(|| Error::InvalidArgument("invalid dense prefilter dimension".into()))
+}
+
+struct DenseHit {
+    doc: u64,
+    distance: f32,
+}
+
+impl Ord for DenseHit {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.distance
+            .total_cmp(&other.distance)
+            .then_with(|| self.doc.cmp(&other.doc))
+    }
+}
+impl PartialOrd for DenseHit {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl PartialEq for DenseHit {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+impl Eq for DenseHit {}
+
+struct BestDistances {
+    heap: BinaryHeap<DenseHit>,
+    cap: usize,
+}
+
+impl BestDistances {
+    fn new(cap: usize) -> Self {
+        Self {
+            heap: BinaryHeap::new(),
+            cap,
+        }
+    }
+
+    fn offer(&mut self, doc: u64, distance: f32) {
+        let hit = DenseHit { doc, distance };
+        if self.heap.len() < self.cap {
+            self.heap.push(hit);
+        } else if let Some(mut worst) = self.heap.peek_mut()
+            && hit < *worst
+        {
+            *worst = hit;
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static RAW_PEAK: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+#[cfg(test)]
+mod tests;
 
 struct SpfreshPendingSpec<'a> {
     vidx_id: u32,
@@ -231,7 +303,7 @@ fn score_spfresh_pending(
     cached: &CachedSpfreshIndex,
     spec: SpfreshPendingSpec<'_>,
     spfresh_pending: &mut [(u64, PostingListId, VectorRecordId)],
-    scored: &mut Vec<(u64, f32)>,
+    scored: &mut BestDistances,
 ) -> Result<()> {
     spfresh_pending.sort_unstable_by_key(|&(_, list_id, _)| list_id);
     let mut unique_lists: Vec<PostingListId> =
@@ -284,10 +356,16 @@ fn score_spfresh_pending(
 
     if !targets.is_empty() {
         let mut raw_f32 = vec![0.0f32; targets.len() * spec.dim];
+        #[cfg(test)]
+        RAW_PEAK.set(
+            RAW_PEAK
+                .get()
+                .max((targets.len(), size_of_val(raw_f32.as_slice()))),
+        );
         ctx.engine
             .fetch_raw_rerank_vectors(cached, &mut loaded_meta, &targets, &mut raw_f32)?;
         for (&doc_u64, vec_slice) in target_doc_ids.iter().zip(raw_f32.chunks_exact(spec.dim)) {
-            scored.push((doc_u64, spec.metric.distance(spec.query, vec_slice)));
+            scored.offer(doc_u64, spec.metric.distance(spec.query, vec_slice));
         }
     }
     Ok(())

@@ -18,8 +18,7 @@ use crate::{
 };
 use contracts::table::{
     BatchGetReq, BatchGetResp, BatchGetTableItems, BatchGetTableKeys, BatchWriteOp, BatchWriteReq,
-    BatchWriteResp, BatchWriteTableOps, Item, KeySchema, MAX_PLATFORM_ITEM_BYTES, TableId,
-    TableKey, TableSchema, validate_item_with_limit,
+    BatchWriteResp, BatchWriteTableOps, Item, KeySchema, TableId, TableKey, TableSchema,
 };
 use model::{Error, Result};
 use std::{
@@ -149,40 +148,43 @@ fn visit_sorted_batch_chunk(
     keyed: &[(Vec<u8>, usize)],
     results: &mut [Option<Item>],
 ) -> Result<()> {
-    let mut cursor = 0usize;
+    visit_sorted_batch_values(snap, keys, |idx, raw| {
+        if let Some(item) =
+            decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)?
+        {
+            store_projected_item(item, &keyed[spans[idx].clone()], results);
+        }
+        Ok(())
+    })
+}
+
+fn visit_sorted_batch_values(
+    snap: &Snapshot,
+    keys: &[&[u8]],
+    mut visit: impl FnMut(usize, &[u8]) -> Result<()>,
+) -> Result<()> {
+    let mut cursor = 0;
     while cursor < keys.len() {
-        let mut visited = 0usize;
-        let mut cb_err = false;
-        let res = snap.visit_inline_sorted(&keys[cursor..], |rel_idx, opt_raw| {
-            visited = rel_idx + 1;
-            if let Some(raw) = opt_raw
-                && let Some(item) =
-                    decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
-                        .inspect_err(|_| cb_err = true)?
-            {
-                let span = &spans[cursor + rel_idx];
-                store_projected_item(item, &keyed[span.start..span.end], results);
+        let start = cursor;
+        let mut callback_failed = false;
+        let result = snap.visit_inline_sorted(&keys[start..], |offset, value| {
+            let idx = start + offset;
+            if let Some(raw) = value {
+                visit(idx, raw).inspect_err(|_| callback_failed = true)?;
             }
+            cursor = idx + 1;
             Ok(())
         });
-        match res {
+        match result {
             Ok(()) => break,
-            Err(Error::Corruption(ref msg))
-                if !cb_err && msg.as_ref() == "inline point query found an overflow value" =>
-            {
-                let overflow_idx = cursor + visited;
-                if overflow_idx >= keys.len() {
-                    return res;
-                }
-                if let Some(Some(item)) = snap.get_with(keys[overflow_idx], |raw| {
-                    decode_and_project_row(snap, ctx.slab, raw, ctx.proj, ctx.max_item_bytes)
-                })? {
-                    let span = &spans[overflow_idx];
-                    store_projected_item(item, &keyed[span.start..span.end], results);
-                }
-                cursor = overflow_idx + 1;
+            Err(error) if !callback_failed && volume::tree::is_inline_point_overflow(&error) => {
+                let Some(key) = keys.get(cursor) else {
+                    return Err(error);
+                };
+                snap.get_with(key, |raw| visit(cursor, raw))?;
+                cursor += 1;
             }
-            Err(e) => return Err(e),
+            Err(error) => return Err(error),
         }
     }
     Ok(())
@@ -207,36 +209,28 @@ fn resolve_batch_op<'a>(
 impl TableEngine {
     pub(crate) fn batch_get_impl(&self, req: &BatchGetReq) -> Result<BatchGetResp> {
         req.validate()?;
-        let mut any_platform = false;
         for entry in &req.tables {
-            if self.get_table_schema(entry.table_id)?.is_platform_managed() {
-                any_platform = true;
-            }
             if entry.consistent_read {
                 self.bridge.read_fence(entry.table_id, None)?;
             }
         }
-        let run = || {
-            let snap = self.store.snapshot()?;
-            let mut tables_out = Vec::with_capacity(req.tables.len());
-            for entry in &req.tables {
-                tables_out.push(self.load_batch_get_table(&snap, entry)?);
-            }
-            Ok(BatchGetResp { tables: tables_out })
-        };
-        if any_platform {
-            model::io::with_class(model::io::Class::Control, run)
-        } else {
-            run()
+        let snap = self.store.snapshot()?;
+        let mut tables = Vec::with_capacity(req.tables.len());
+        for entry in &req.tables {
+            let schema = self.point_read_schema(&snap, entry.table_id)?;
+            tables.push(self.with_table_io_class(&schema, || {
+                self.load_batch_get_table(&snap, entry, &schema)
+            })?);
         }
+        Ok(BatchGetResp { tables })
     }
 
     fn load_batch_get_table(
         &self,
         snap: &Snapshot,
         entry: &BatchGetTableKeys,
+        schema: &TableSchema,
     ) -> Result<BatchGetTableItems> {
-        let schema = self.get_table_schema(entry.table_id)?;
         let proj = entry
             .projection_expr
             .as_deref()
@@ -276,22 +270,11 @@ impl TableEngine {
     }
 
     pub(crate) fn batch_write_impl(&self, req: &BatchWriteReq) -> Result<BatchWriteResp> {
-        req.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
-        let exceeds_user_cap = req.validate().is_err();
+        req.validate_structure()?;
         let mut any_platform = false;
         let mut items = Vec::new();
         for table_ops in &req.tables {
-            if exceeds_user_cap {
-                let schema = self.get_table_schema(table_ops.table_id)?;
-                any_platform |= schema.is_platform_managed();
-                for op in &table_ops.ops {
-                    if let BatchWriteOp::Put(item) = op {
-                        validate_item_with_limit(item, schema.max_item_bytes())?;
-                    }
-                }
-            } else {
-                any_platform |= self.schema_catalog.peek_is_platform(table_ops.table_id);
-            }
+            any_platform |= self.schema_catalog.peek_is_platform(table_ops.table_id);
             items.extend(table_ops.ops.iter().map(|op| (table_ops.table_id, op)));
         }
 
@@ -316,7 +299,7 @@ impl TableEngine {
         let mut chunk_ends = vec![items.len()];
         let mut rejected = Vec::new();
         let mut stop_error = None;
-        let mut validate_request = true;
+        let mut validated_limits = BTreeMap::new();
         while let Some(&end) = chunk_ends.last() {
             let chunk = &items[offset..end];
             let Some(&(primary_tid, _)) = chunk.first() else {
@@ -330,6 +313,7 @@ impl TableEngine {
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
+            let validate_request = validated_limits.is_empty();
             let mut staged = 0;
             let mut singleton_key = None;
             let mut commit = || {
@@ -340,9 +324,10 @@ impl TableEngine {
                     // Share schema resolutions across passes on this snapshot only.
                     let mut schemas = BTreeMap::new();
                     if validate_request {
-                        self.validate_batch_write_keys(tx, items, &mut schemas)?;
+                        self.validate_batch_write(tx, items, &mut schemas, &mut validated_limits)?;
                     }
-                    staged = self.stage_batch_write_chunk(tx, chunk, &mut schemas)?;
+                    staged =
+                        self.stage_batch_write_chunk(tx, chunk, &mut schemas, &validated_limits)?;
                     if validate_request {
                         // Clear the logical limits for later items before committing any prefix.
                         // Only the actual CoW commit can enforce the appended-page budget.
@@ -361,7 +346,6 @@ impl TableEngine {
                 })
             };
             let result = commit();
-            validate_request = false;
             match result {
                 Ok(()) => {}
                 Err(error)
@@ -440,15 +424,19 @@ impl TableEngine {
         Ok(schema)
     }
 
-    fn validate_batch_write_keys(
+    fn validate_batch_write(
         &self,
         tx: &TableWriteTx,
         items: &[(TableId, &BatchWriteOp)],
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
+        validated_limits: &mut BTreeMap<TableId, usize>,
     ) -> Result<()> {
         let mut seen_keys = BTreeSet::new();
         for &(table_id, op) in items {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            let limit = schema.max_item_bytes();
+            validate_batch_op(op, limit, None)?;
+            validated_limits.insert(table_id, limit);
             let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
             if new_item.is_some() {
                 validate_platform_key_not_reserved(schema, &key)?;
@@ -485,12 +473,18 @@ impl TableEngine {
         tx: &mut TableWriteTx,
         items: &[(TableId, &BatchWriteOp)],
         schemas: &mut BTreeMap<TableId, Arc<TableSchema>>,
+        validated_limits: &BTreeMap<TableId, usize>,
     ) -> Result<usize> {
         self.limit_table_write_ops(tx)?;
         let now_ms = (self.now_ms)();
         let mut preimage_sizes = BTreeMap::new();
         for (idx, &(table_id, op)) in items.iter().enumerate() {
             let schema = self.batch_write_schema(tx, schemas, table_id)?;
+            validate_batch_op(
+                op,
+                schema.max_item_bytes(),
+                validated_limits.get(&table_id).copied(),
+            )?;
             match tx.with_savepoint(|tx| {
                 self.apply_batch_write_op(tx, schema, op, now_ms)?;
                 self.validate_batch_write_bytes(tx, &mut preimage_sizes, idx > 0)
@@ -517,9 +511,6 @@ impl TableEngine {
         now_ms: u64,
     ) -> Result<()> {
         let table_id = schema.id;
-        if let BatchWriteOp::Put(item) = op {
-            validate_item_with_limit(item, schema.max_item_bytes())?;
-        }
         let (key, new_item) = resolve_batch_op(op, &schema.key_schema)?;
         if new_item.is_some() {
             validate_platform_key_not_reserved(schema, &key)?;
@@ -548,6 +539,26 @@ impl TableEngine {
     }
 }
 
+fn validate_batch_op(
+    op: &BatchWriteOp,
+    limit: usize,
+    validated_limit: Option<usize>,
+) -> Result<()> {
+    // Only the byte ceiling affects tree validation. Keys are resolved
+    // against the current schema on every attempt, including retries.
+    if validated_limit == Some(limit) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    if matches!(op, BatchWriteOp::Put(_)) {
+        validation_tests::VISITS.with(|n| n.set(n.get() + 1));
+    }
+    op.validate_with_limit(limit)
+}
+
+#[cfg(test)]
+mod validation_tests;
+
 fn batch_write_context(table_id: TableId) -> WriteContext {
     WriteContext {
         table_id,
@@ -565,5 +576,7 @@ fn unprocessed_batch_items(items: &[(TableId, &BatchWriteOp)]) -> Vec<BatchWrite
         .collect()
 }
 
+#[cfg(test)]
+mod read_tests;
 #[cfg(test)]
 mod write_tests;

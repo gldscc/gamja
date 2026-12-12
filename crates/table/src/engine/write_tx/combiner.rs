@@ -62,6 +62,7 @@ impl OpSlot {
 }
 
 struct PendingCombinableOp {
+    submitter: Arc<TableEngine>,
     table_id: TableId,
     ctx: WriteContext,
     task: QueuedWriteTask,
@@ -116,7 +117,7 @@ impl ShardCombiner {
         ShardExclusiveGuard { shard: self }
     }
 
-    fn drain_as_leader(&self, engine: &TableEngine, releases: &mut Vec<PendingSlabRelease>) {
+    fn drain_as_leader(&self, releases: &mut Vec<PendingSlabRelease>) {
         let mut notify_waiters = false;
         loop {
             let batch = {
@@ -133,7 +134,7 @@ impl ShardCombiner {
                 self.space_cv.notify_all();
                 batch
             };
-            if let Some(pending) = execute_combined_batch(engine, batch) {
+            if let Some(pending) = execute_combined_batch(batch) {
                 releases.push(pending);
             }
             notify_waiters = true;
@@ -209,13 +210,23 @@ impl Drop for BatchSlotGuard {
 }
 
 fn pop_same_table_batch(queue: &mut VecDeque<PendingCombinableOp>) -> Vec<PendingCombinableOp> {
-    let Some(target_tid) = queue.front().map(|op| op.table_id) else {
+    let Some(first) = queue.front() else {
         return Vec::new();
     };
+    // Clones share a store and durability bridge through the coordinator, but
+    // with_slab_port can change the allocator owned by a transaction. Never
+    // let a later compatible write overtake an incompatible one on this table.
+    let target_tid = first.table_id;
+    let slab = Arc::clone(first.submitter.slab_port());
     let mut batch = Vec::with_capacity(queue.len().min(MAX_COMBINED_BATCH));
     let mut remaining = VecDeque::with_capacity(queue.len());
     while let Some(op) = queue.pop_front() {
         if op.table_id == target_tid && batch.len() < MAX_COMBINED_BATCH {
+            if !Arc::ptr_eq(&slab, op.submitter.slab_port()) {
+                remaining.push_back(op);
+                remaining.append(queue);
+                break;
+            }
             batch.push(op);
         } else {
             remaining.push_back(op);
@@ -225,23 +236,19 @@ fn pop_same_table_batch(queue: &mut VecDeque<PendingCombinableOp>) -> Vec<Pendin
     batch
 }
 
-fn execute_combined_batch(
-    engine: &TableEngine,
-    batch: Vec<PendingCombinableOp>,
-) -> Option<PendingSlabRelease> {
-    if batch.is_empty() {
-        return None;
-    }
-    let target_tid = batch[0].table_id;
+fn execute_combined_batch(batch: Vec<PendingCombinableOp>) -> Option<PendingSlabRelease> {
+    let first = batch.first()?;
+    let engine = Arc::clone(&first.submitter);
+    let target_tid = first.table_id;
     let is_platform = engine
         .get_table_schema(target_tid)
         .is_ok_and(|s| s.is_platform_managed());
     if is_platform {
         model::io::with_class(model::io::Class::Control, || {
-            execute_combined_batch_inner(engine, target_tid, batch)
+            execute_combined_batch_inner(&engine, target_tid, batch)
         })
     } else {
-        execute_combined_batch_inner(engine, target_tid, batch)
+        execute_combined_batch_inner(&engine, target_tid, batch)
     }
 }
 
@@ -252,8 +259,8 @@ fn execute_combined_batch_inner(
 ) -> Option<PendingSlabRelease> {
     let mut slot_guard = BatchSlotGuard::new(&batch);
 
-    let snap = match engine.store.snapshot() {
-        Ok(snap) => snap,
+    let mut wtx = match engine.begin_write_tx() {
+        Ok(tx) => tx,
         Err(err) => {
             for op in batch {
                 op.slot.set_once(Err(err.duplicate()));
@@ -263,15 +270,18 @@ fn execute_combined_batch_inner(
         }
     };
 
-    let mut wtx = TableWriteTx::new(snap, engine.cold_runtime.slab_port_cloned());
     let mut results = Vec::with_capacity(batch.len());
     let mut commit_ctx: Option<WriteContext> = None;
 
     for op in batch {
         let PendingCombinableOp {
-            ctx, task, slot, ..
+            submitter,
+            ctx,
+            task,
+            slot,
+            ..
         } = op;
-        let op_res = wtx.with_savepoint(|tx| task(engine, tx));
+        let op_res = wtx.with_savepoint(|tx| task(&submitter, tx));
         if op_res.is_ok() && commit_ctx.is_none() {
             commit_ctx = Some(ctx);
         }
@@ -359,7 +369,7 @@ impl TableWriteCoordinator {
             let mut releases = Vec::new();
             let leader_guard = LeaderGuard { shard };
             let own_res = engine.run_write_tx_locked_deferred(table_id, ctx, inline);
-            shard.drain_as_leader(engine, &mut releases);
+            shard.drain_as_leader(&mut releases);
             drop(leader_guard);
             let out = match own_res {
                 Ok((val, pending)) => {
@@ -375,6 +385,7 @@ impl TableWriteCoordinator {
         }
 
         drop(state);
+        let submitter = Arc::new(engine.clone());
         let task = into_queued();
         let mut state = shard.state.lock();
         while state.queue.len() >= MAX_COMBINED_BATCH {
@@ -383,6 +394,7 @@ impl TableWriteCoordinator {
 
         let slot = Arc::new(OpSlot::new());
         state.queue.push_back(PendingCombinableOp {
+            submitter,
             table_id,
             ctx: ctx.clone(),
             task,
@@ -401,10 +413,10 @@ impl TableWriteCoordinator {
 
                 let mut releases = Vec::new();
                 let leader_guard = LeaderGuard { shard };
-                if let Some(pending) = execute_combined_batch(engine, batch) {
+                if let Some(pending) = execute_combined_batch(batch) {
                     releases.push(pending);
                 }
-                shard.drain_as_leader(engine, &mut releases);
+                shard.drain_as_leader(&mut releases);
                 drop(leader_guard);
                 for pending in releases {
                     pending.flush();
@@ -420,3 +432,6 @@ impl TableWriteCoordinator {
         }
     }
 }
+
+#[cfg(test)]
+mod writer_context_tests;

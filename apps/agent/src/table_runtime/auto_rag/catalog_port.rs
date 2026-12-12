@@ -45,6 +45,7 @@ pub trait AutoRagCatalogPort: Send + Sync {
         &self,
         spec: &TableSpec,
         generation: &TableGeneration,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema>;
 
     fn create_hidden_generation_table(
@@ -58,8 +59,18 @@ pub trait AutoRagCatalogPort: Send + Sync {
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
-        activated_at_ms: u64,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema>;
+
+    /// Complete any source-shard unbind after a committed destination binding.
+    fn finish_generation_swap(
+        &self,
+        _name: &TableName,
+        _old: TableId,
+        _new: TableId,
+    ) -> Result<()> {
+        Ok(())
+    }
 
     fn delete_table(&self, table_id: TableId) -> Result<()>;
 
@@ -83,13 +94,14 @@ impl AutoRagCatalogPort for TableEngine {
         &self,
         spec: &TableSpec,
         generation: &TableGeneration,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
         let id = EmbeddedTableIdCatalog.user_table_id(self)?;
         let mut schema = spec.clone().into_schema(id);
         if schema.incarnation == 0 {
             schema.incarnation = allocate_table_incarnation();
         }
-        self.create_table_with_generation(&schema, Some(generation))?;
+        self.create_table_with_generation(&schema, generation, clock)?;
         Ok(schema)
     }
 
@@ -112,9 +124,9 @@ impl AutoRagCatalogPort for TableEngine {
         name: &TableName,
         expected_old_id: TableId,
         new_id: TableId,
-        activated_at_ms: u64,
+        clock: &dyn Fn() -> u64,
     ) -> Result<TableSchema> {
-        self.swap_table_name_binding(name, expected_old_id, new_id, activated_at_ms)
+        self.swap_table_name_binding(name, expected_old_id, new_id, clock)
     }
 
     fn delete_table(&self, table_id: TableId) -> Result<()> {

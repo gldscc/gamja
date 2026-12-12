@@ -85,6 +85,14 @@ pub struct Tree {
     root: Option<Address>,
 }
 
+const INLINE_POINT_OVERFLOW: &str = "inline point query found an overflow value";
+
+/// Identify an out-of-line value reported by the inline reader.
+/// Callers must exclude errors returned by their own visitor first.
+pub fn is_inline_point_overflow(error: &Error) -> bool {
+    matches!(error, Error::Corruption(message) if message == INLINE_POINT_OVERFLOW)
+}
+
 pub(crate) enum SortedValue<'a> {
     Missing,
     Inline(&'a [u8]),
@@ -111,9 +119,7 @@ impl Tree {
         self.visit_sorted(reader, keys, |index, value| match value {
             SortedValue::Missing => visit(index, None),
             SortedValue::Inline(bytes) => visit(index, Some(bytes)),
-            SortedValue::Overflow => Err(Error::corruption(
-                "inline point query found an overflow value",
-            )),
+            SortedValue::Overflow => Err(Error::corruption(INLINE_POINT_OVERFLOW)),
         })
     }
 

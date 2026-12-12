@@ -160,10 +160,7 @@ impl HookEngine {
     }
 
     pub fn dedup_cache_len(&self) -> usize {
-        self.state
-            .lock()
-            .map(|s| s.dedup_seen_ms.len())
-            .unwrap_or(0)
+        self.state.lock().map(|s| s.dedup_cache_len()).unwrap_or(0)
     }
 
     /// Evaluate whether `event` matches `filter` (`min_severity`, `event_types`, `subjects`, `tenant_scope`).

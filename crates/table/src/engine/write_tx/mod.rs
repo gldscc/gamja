@@ -7,6 +7,8 @@ mod exec;
 pub(crate) use exec::PendingSlabRelease;
 
 #[cfg(test)]
+mod multivec_tests;
+#[cfg(test)]
 mod tests;
 
 use self::codec::{
@@ -15,7 +17,10 @@ use self::codec::{
 };
 #[cfg(test)]
 use crate::engine::TableEngine;
-use crate::engine::hybrid::delta::{MultiVecDelta, PayloadDelta};
+use crate::engine::hybrid::{
+    cache::MultiVectorIndexCache,
+    delta::{MultiVecDelta, PayloadDelta},
+};
 use contracts::{
     slab::{ExtentPtr, SlabPort, StagedExtents},
     table::{TABLE_KEY_PREFIX, TableConflict, TableId},
@@ -68,14 +73,39 @@ pub struct TableWriteTx {
     pub(super) estimated_bytes: usize,
     tx_ops: usize,
     table_op_limit: Option<usize>,
+    sizing_only: bool,
     hybrid_extent_added: u64,
     hybrid_extent_removed: u64,
     touched_vec_deltas: Vec<(TableId, u32)>,
     payload_deltas: Vec<PayloadDelta>,
+    multivec_cache: Option<MultiVectorIndexCache>,
     multivec_deltas: Vec<MultiVecDelta>,
     pub(super) staged_extents: StagedExtents,
     pending_slab_releases: Vec<ExtentPtr>,
     savepoints: Vec<child::SavepointUndo>,
+}
+
+/// The discarded singleton overlay needs exact logical lengths for counters and
+/// a safe wire bound before the prefix commits. Only the slab knows the eventual
+/// codec, so size each chunk as the widest pointer without hashing or staging it.
+fn sizing_extent(len: usize) -> Result<ExtentPtr> {
+    use contracts::slab::{BaseCodec, BasePtr, Codec, ContentId, SlabId};
+
+    let raw_len = u32::try_from(len)
+        .map_err(|_| Error::InvalidArgument("slab chunk length exceeds u32".into()))?;
+    let base = BasePtr {
+        content_id: ContentId::ZERO,
+        slab_id: SlabId(1),
+        byte_offset: 0,
+        stored_len: raw_len,
+        raw_len,
+        codec: BaseCodec::Raw,
+    };
+    Ok(ExtentPtr {
+        codec: Codec::Delta,
+        delta_base: Some(base),
+        ..base.into_ptr()
+    })
 }
 
 impl TableWriteTx {
@@ -88,10 +118,12 @@ impl TableWriteTx {
             estimated_bytes: 8,
             tx_ops: 0,
             table_op_limit: None,
+            sizing_only: false,
             hybrid_extent_added: 0,
             hybrid_extent_removed: 0,
             touched_vec_deltas: Vec::new(),
             payload_deltas: Vec::new(),
+            multivec_cache: None,
             multivec_deltas: Vec::new(),
             staged_extents,
             pending_slab_releases: Vec::new(),
@@ -118,6 +150,9 @@ impl TableWriteTx {
     pub(crate) fn slab_put_chunks(&mut self, slices: &[&[u8]]) -> Result<Vec<ExtentPtr>> {
         if slices.is_empty() {
             return Ok(Vec::new());
+        }
+        if self.sizing_only {
+            return slices.iter().map(|raw| sizing_extent(raw.len())).collect();
         }
         let batch: Vec<(&[u8], model::cdc::Sketch)> = slices
             .iter()
@@ -154,6 +189,7 @@ impl TableWriteTx {
             .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?;
         let mut probe = Self::new(snapshot, Arc::clone(&self.slab_port));
         probe.table_op_limit = self.table_op_limit;
+        probe.sizing_only = true;
         let result = f(&mut probe);
         self.snapshot = probe.snapshot.take();
         result
@@ -172,6 +208,22 @@ impl TableWriteTx {
 
     pub(crate) fn stage_payload_delta(&mut self, delta: PayloadDelta) {
         self.payload_deltas.push(delta);
+    }
+
+    pub(crate) fn can_stage_multivec(&self, table_id: TableId, mv_id: u32, prev_ver: u64) -> bool {
+        let Some(cache) = &self.multivec_cache else {
+            return false;
+        };
+        let indexes = cache.load();
+        let Some(cached) = indexes.get(&(table_id, mv_id)) else {
+            return false;
+        };
+        // A combined write advances the staged version before the resident one.
+        // Savepoint rollback truncates this same delta chain.
+        cached.read_at(prev_ver).is_some()
+            || self.multivec_deltas.iter().rev().any(|delta| {
+                delta.table_id == table_id && delta.mv_id == mv_id && delta.new_ver == prev_ver
+            })
     }
 
     pub(crate) fn stage_multivec_delta(&mut self, delta: MultiVecDelta) {

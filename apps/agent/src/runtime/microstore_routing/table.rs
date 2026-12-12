@@ -186,7 +186,7 @@ impl MicroStoreTableRouter {
     pub(super) fn install_table_with_generation(
         &self,
         schema: &TableSchema,
-        generation: Option<&TableGeneration>,
+        generation: Option<(&TableGeneration, &dyn Fn() -> u64)>,
     ) -> Result<()> {
         schema.validate()?;
         let name = TableName::parse(&schema.name)?;
@@ -214,13 +214,13 @@ impl MicroStoreTableRouter {
     fn install_table_on_shard_with_generation(
         &self,
         schema: &TableSchema,
-        generation: Option<&TableGeneration>,
+        generation: Option<(&TableGeneration, &dyn Fn() -> u64)>,
     ) -> Result<()> {
         let shard = self.router.pin_key_healthy(&schema.id.0.to_be_bytes())?;
         let eng = self.resolve_shard_engine(&shard)?;
-        if generation.is_some() {
+        if let Some((generation, clock)) = generation {
             eng.engine()
-                .create_table_with_generation(schema, generation)?;
+                .create_table_with_generation(schema, generation, clock)?;
         } else {
             eng.create_table(schema)?;
         }
