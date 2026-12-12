@@ -153,6 +153,10 @@ impl EmbedEndpointConfig {
 pub struct DerivationFingerprint(pub(crate) [u8; 32]);
 
 impl DerivationFingerprint {
+    pub fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     pub fn new(
         policy: &AutoRagPolicy,
         schema: &crate::table::TableSchema,

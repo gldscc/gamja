@@ -30,9 +30,9 @@ pub struct AutoRagStats {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DocChunkIndexRecord {
-    /// Missing proof permits cleanup by key but never cache reuse.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub derivation: Option<super::DerivationFingerprint>,
+    pub derivation: super::DerivationFingerprint,
+    /// False while incompatible rows may have been partially written.
+    pub committed: bool,
     pub policy_id: String,
     pub bucket: String,
     pub object_key: String,
@@ -46,6 +46,21 @@ pub struct DocChunkIndexRecord {
 }
 
 impl DocChunkIndexRecord {
+    /// The same proof gates unchanged documents, individual bodies and backfill skips.
+    pub fn permits_reuse(
+        &self,
+        policy_id: &str,
+        bucket: &str,
+        key: &str,
+        derivation: super::DerivationFingerprint,
+    ) -> bool {
+        self.committed
+            && self.derivation == derivation
+            && self.policy_id == policy_id
+            && self.bucket == bucket
+            && self.object_key == key
+    }
+
     /// Validate record identifiers and bounded key/hash lists.
     pub fn validate(&self) -> Result<()> {
         validate_rag_id(&self.policy_id, "invalid DocChunkIndexRecord policy_id")?;

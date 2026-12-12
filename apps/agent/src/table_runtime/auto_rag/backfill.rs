@@ -331,7 +331,7 @@ impl AutoRagRuntime {
             return Ok((0, 0));
         }
 
-        let derivation = worker.backfill_derivation(policy, target_table_id)?;
+        let can_skip = worker.backfill_can_skip(policy, target_table_id, preserve_existing)?;
         let key_refs: Vec<&str> = matched.iter().map(|o| o.key.as_str()).collect();
         let existing = worker.get_index_records_for_generation(
             &policy.policy_id,
@@ -345,10 +345,13 @@ impl AutoRagRuntime {
             Vec::with_capacity(matched.len());
         for (obj, prev) in matched.into_iter().zip(existing) {
             if prev.as_ref().is_some_and(|p| {
-                p.derivation == Some(derivation(obj.content_type.as_deref(), &obj.key))
-                    && (preserve_existing
-                        || (obj.size <= policy.max_object_bytes
-                            && p.source_etag.as_deref() == Some(obj.etag.as_str())))
+                can_skip(
+                    p,
+                    obj.content_type.as_deref(),
+                    &obj.key,
+                    &obj.etag,
+                    obj.size,
+                )
             }) {
                 ok_total = ok_total.saturating_add(1);
             } else if obj.size <= policy.max_object_bytes || prev.is_some() {
