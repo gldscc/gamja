@@ -63,6 +63,18 @@ pub struct DirectoryService {
     lookup_index_ready: Arc<AtomicBool>,
 }
 
+impl UserRecord {
+    fn directory_email(&mut self) -> contracts::directory::DirectoryEmail<'_> {
+        contracts::directory::DirectoryEmail {
+            address: &mut self.email,
+            verified: &mut self.email_verified,
+            verified_at_ms: &mut self.email_verified_at_ms,
+            pending: &mut self.pending_email,
+            challenge: &mut self.email_challenge,
+        }
+    }
+}
+
 impl DirectoryService {
     pub fn new(
         store: VaultStore,
@@ -148,6 +160,7 @@ impl DirectoryService {
             email_verified: req.email_verified,
             email_verified_at_ms: req.email_verified.then_some(now),
             pending_email: None,
+            email_challenge: None,
             password_hash,
             totp_sealed_b64: None,
             passkeys: Vec::new(),
@@ -171,6 +184,7 @@ impl DirectoryService {
         &self,
         user: &UserRecord,
         prev: Option<(&UserRecord, &str)>,
+        verification_token: Option<Item>,
     ) -> Result<()> {
         let condition = auth::scim::user_row_condition(prev.map(|(_, raw)| raw));
         validate_principal_tags(&user.principal_tags)?;
@@ -215,6 +229,16 @@ impl DirectoryService {
             &old_pks,
             &mut actions,
         );
+        // A competing send that loses the USER CAS must also lose its token write.
+        if let Some(item) = verification_token {
+            let token_put = TransactWriteAction::Put {
+                table_id: self.store.ids.idp_tokens,
+                item,
+                condition: None,
+            };
+            token_put.validate_with_limit(MAX_PLATFORM_ITEM_BYTES)?;
+            actions.push(token_put);
+        }
         self.store.table.transact_write(&TransactWriteReq {
             client_request_token: None,
             items: actions,
@@ -231,7 +255,7 @@ impl DirectoryService {
                 "reserved local IdP client subject namespace".into(),
             ));
         }
-        self.put_user_transact(user, None)
+        self.put_user_transact(user, None, None)
     }
 
     pub fn get_user(&self, tenant: &str, user_id: &str) -> Result<Option<UserRecord>> {
@@ -283,6 +307,39 @@ impl DirectoryService {
     where
         F: FnMut(&mut UserRecord) -> Result<()>,
     {
+        self.mutate_user(tenant, user_id, |user, prev| {
+            f(user)?;
+            if user.email_verified != prev.email_verified
+                || user.email_verified_at_ms != prev.email_verified_at_ms
+                || user.pending_email != prev.pending_email
+                || user.email_challenge != prev.email_challenge
+            {
+                return Err(Error::Unauthorized);
+            }
+            if user.email != prev.email {
+                let next = std::mem::replace(&mut user.email, prev.email.clone());
+                user.directory_email().replace(&next)?;
+            }
+            Ok(None)
+        })
+    }
+
+    pub(super) fn update_email<F>(
+        &self,
+        tenant: &str,
+        user_id: &str,
+        mut f: F,
+    ) -> Result<UserRecord>
+    where
+        F: FnMut(contracts::directory::DirectoryEmail<'_>) -> Result<Option<Item>>,
+    {
+        self.mutate_user(tenant, user_id, |user, _| f(user.directory_email()))
+    }
+
+    fn mutate_user<F>(&self, tenant: &str, user_id: &str, mut f: F) -> Result<UserRecord>
+    where
+        F: FnMut(&mut UserRecord, &UserRecord) -> Result<Option<Item>>,
+    {
         let pk = format!("{PK_USER_PREFIX}{tenant}#{user_id}");
         for _ in 0..8 {
             let (mut user, raw_prev): (UserRecord, String) = self
@@ -290,7 +347,7 @@ impl DirectoryService {
                 .get_json_with_raw(self.store.ids.idp_directory, &pk, SK_META)?
                 .ok_or(Error::NotFound)?;
             let prev_snapshot = user.clone();
-            f(&mut user)?;
+            let verification_token = f(&mut user, &prev_snapshot)?;
             if user.tenant != prev_snapshot.tenant || user.user_id != prev_snapshot.user_id {
                 return Err(Error::InvalidArgument("user identity is immutable".into()));
             }
@@ -305,7 +362,11 @@ impl DirectoryService {
                     .checked_add(1)
                     .ok_or_else(|| Error::Corruption("user row version exhausted".into()))?,
             );
-            match self.put_user_transact(&user, Some((&prev_snapshot, &raw_prev))) {
+            match self.put_user_transact(
+                &user,
+                Some((&prev_snapshot, &raw_prev)),
+                verification_token,
+            ) {
                 Ok(()) => return Ok(user),
                 Err(Error::Conflict(_)) => continue,
                 Err(e) => return Err(e),
