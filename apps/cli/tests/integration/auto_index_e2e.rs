@@ -94,12 +94,12 @@ impl FakeEmbedServer {
         format!("http://{}/v1/embeddings", self.addr)
     }
 
-    fn has_held_requests(&self) -> bool {
+    fn has_full_backfill_window(&self) -> bool {
         self.state
             .held_keys
             .lock()
             .as_ref()
-            .is_some_and(|keys| !keys.is_empty())
+            .is_some_and(|keys| keys.len() == DEFAULT_BACKFILL_CONCURRENCY)
     }
 
     fn release_hold(&self) -> BTreeSet<String> {
@@ -472,20 +472,22 @@ fn auto_index_kill_and_resume_multi_process() {
         .unwrap();
     assert!(matches!(put_resp, AutoRagRpcResp::BucketAutoIndexStatus(_)));
 
-    // Wait until page 1 (64 docs) is durably committed and page 2 is in flight at the fake provider.
-    wait_until(30, "page 1 committed and page 2 in flight", || {
+    // A provider handler can still be waiting to register its key when the agent dies.
+    // Block every backfill slot before killing it so the retry set is complete.
+    wait_until(30, "page 1 committed and full page 2 window held", || {
         let st = get_bucket_status(&peer_pool, agent_rpc, "docs")?;
         (st.state == BucketAutoIndexPhase::Backfilling
             && st.indexed >= COMMITTED_BEFORE_KILL as u64
-            && fake_embed.has_held_requests())
+            && fake_embed.has_full_backfill_window())
         .then_some(())
     });
 
     // SIGKILL the agent mid-backfill, release the fake provider gate, and restart on the same image.
     agent.kill_and_wait();
     let held_keys = fake_embed.release_hold();
-    assert!(
-        (1..=DEFAULT_BACKFILL_CONCURRENCY).contains(&held_keys.len()),
+    assert_eq!(
+        held_keys.len(),
+        DEFAULT_BACKFILL_CONCURRENCY,
         "unexpected in-flight keys at kill: {held_keys:?}"
     );
     peer_pool.evict_endpoint(agent_rpc);
