@@ -1,19 +1,20 @@
 //! Binary wire encoder and decoder for `TableRpcResponse`.
 
-use super::{FrameKind, Reader, TableRpcResponse, TableWireVersion, Writer, encode_framed};
+use super::{
+    FrameKind, Reader, TableRpcResponse, TableWireVersion, Writer, decode_framed, encode_framed,
+};
 use crate::table::{
     dto::{
-        BatchGetResp, BatchGetTableItems, BatchWriteResp, CdcEventKind, CompactVectorsResp,
-        MAX_BATCH_GET_ITEMS, MAX_CDC_POLL_LIMIT, MAX_VECTOR_TOP_K, PollCdcResp,
-        PrepareTransactResp, TableMetricsSnapshot, TableStreamRecord, TransactWriteResp,
-        VectorQueryResp, VectorSearchHit,
+        BatchGetResp, BatchGetTableItems, BatchWriteResp, CompactVectorsResp, MAX_BATCH_GET_ITEMS,
+        MAX_VECTOR_TOP_K, PollCdcResp, PrepareTransactResp, TableMetricsSnapshot,
+        TransactWriteResp, VectorQueryResp, VectorSearchHit,
     },
     expr::{
         DeleteItemResp, GetItemResp, MAX_QUERY_LIMIT, PutItemResp, QueryResp, ScanResp,
         UpdateItemResp,
     },
     item::{Item, TableKey},
-    partition::{PartitionDirectorySnapshot, PartitionId, PartitionRange},
+    partition::{PartitionDirectorySnapshot, PartitionRange},
     schema::{TableId, TableSchema},
 };
 use model::Error;
@@ -48,6 +49,7 @@ enum RespTag {
     TableListV2 = 22,
     TableSchemaV3 = 23,
     TableListV3 = 24,
+    PollCdcV4 = 25,
 }
 
 impl RespTag {
@@ -69,18 +71,21 @@ impl RespTag {
             TableRpcResponse::TableSchema(_) => match version {
                 TableWireVersion::V1 => Self::TableSchema,
                 TableWireVersion::V2 => Self::TableSchemaV2,
-                TableWireVersion::V3 => Self::TableSchemaV3,
+                TableWireVersion::V3 | TableWireVersion::V4 => Self::TableSchemaV3,
             },
             TableRpcResponse::DirectorySnapshot(_) => Self::DirectorySnapshot,
             TableRpcResponse::PartitionRange(_) => Self::PartitionRange,
-            TableRpcResponse::PollCdc(_) => Self::PollCdc,
+            TableRpcResponse::PollCdc(_) => match version {
+                TableWireVersion::V4 => Self::PollCdcV4,
+                _ => Self::PollCdc,
+            },
             TableRpcResponse::Metrics(_) => Self::Metrics,
             TableRpcResponse::HybridQuery(_) => Self::HybridQuery,
             TableRpcResponse::MultiVectorQuery(_) => Self::MultiVectorQuery,
             TableRpcResponse::TableList(_) => match version {
                 TableWireVersion::V1 => Self::TableList,
                 TableWireVersion::V2 => Self::TableListV2,
-                TableWireVersion::V3 => Self::TableListV3,
+                TableWireVersion::V3 | TableWireVersion::V4 => Self::TableListV3,
             },
         }
     }
@@ -112,25 +117,9 @@ impl RespTag {
             22 => Ok(Self::TableListV2),
             23 => Ok(Self::TableSchemaV3),
             24 => Ok(Self::TableListV3),
+            25 => Ok(Self::PollCdcV4),
             _ => Err(Error::corruption("unknown table RPC response tag")),
         }
-    }
-}
-
-const fn cdc_event_kind_tag(kind: CdcEventKind) -> u8 {
-    match kind {
-        CdcEventKind::Insert => 0,
-        CdcEventKind::Modify => 1,
-        CdcEventKind::Remove => 2,
-    }
-}
-
-fn cdc_event_kind_from_tag(tag: u8) -> Result<CdcEventKind> {
-    match tag {
-        0 => Ok(CdcEventKind::Insert),
-        1 => Ok(CdcEventKind::Modify),
-        2 => Ok(CdcEventKind::Remove),
-        _ => Err(Error::corruption("unknown CDC event kind tag")),
     }
 }
 
@@ -150,9 +139,23 @@ pub fn encode_rpc_response_versioned(
     })
 }
 
+pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
+    decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp(None))
+}
+
+/// Decodes a response and requires generation metadata for a V4 CDC poll.
+pub fn decode_rpc_response_versioned(
+    bytes: &[u8],
+    version: TableWireVersion,
+) -> Result<TableRpcResponse> {
+    decode_framed(bytes, FrameKind::RpcResponse, |r| {
+        r.read_rpc_resp(Some(version))
+    })
+}
+
 impl Writer<'_> {
     pub(crate) fn write_rpc_resp(&mut self, resp: &TableRpcResponse) -> Result<()> {
-        self.write_rpc_resp_versioned(resp, TableWireVersion::V3)
+        self.write_rpc_resp_versioned(resp, TableWireVersion::V4)
     }
 
     pub(crate) fn write_rpc_resp_versioned(
@@ -191,7 +194,7 @@ impl Writer<'_> {
             TableRpcResponse::TableSchema(s) => self.write_validated_schema_resp(s, version),
             TableRpcResponse::DirectorySnapshot(d) => self.write_validated_directory_resp(d),
             TableRpcResponse::PartitionRange(p) => self.write_validated_partition_resp(p),
-            TableRpcResponse::PollCdc(r) => self.write_poll_cdc_resp(r),
+            TableRpcResponse::PollCdc(r) => self.write_poll_cdc_resp(tag, r),
             TableRpcResponse::Metrics(m) => self.write_metrics_resp(m),
             TableRpcResponse::HybridQuery(r) => {
                 self.u8(tag as u8);
@@ -205,7 +208,7 @@ impl Writer<'_> {
                 self.u8(tag as u8);
                 self.vec(tables, |w, s| {
                     s.validate()?;
-                    if version != TableWireVersion::V3
+                    if !version.supports_stream_schema()
                         && (s.schema_version != 0 || s.stream_specification.is_some())
                     {
                         return Err(Error::Conflict(
@@ -215,7 +218,7 @@ impl Writer<'_> {
                     match version {
                         TableWireVersion::V1 => w.write_schema_v1(s),
                         TableWireVersion::V2 => w.write_schema_v2(s),
-                        TableWireVersion::V3 => w.write_schema_v3(s),
+                        TableWireVersion::V3 | TableWireVersion::V4 => w.write_schema_v3(s),
                     }
                 })
             }
@@ -299,7 +302,7 @@ impl Writer<'_> {
         version: TableWireVersion,
     ) -> Result<()> {
         s.validate()?;
-        if version != TableWireVersion::V3
+        if !version.supports_stream_schema()
             && (s.schema_version != 0 || s.stream_specification.is_some())
         {
             return Err(Error::Conflict(
@@ -315,7 +318,7 @@ impl Writer<'_> {
                 self.u8(RespTag::TableSchemaV2 as u8);
                 self.write_schema_v2(s)
             }
-            TableWireVersion::V3 => {
+            TableWireVersion::V3 | TableWireVersion::V4 => {
                 self.u8(RespTag::TableSchemaV3 as u8);
                 self.write_schema_v3(s)
             }
@@ -336,22 +339,9 @@ impl Writer<'_> {
 
     // -- CDC & Telemetry responses -------------------------------------------
 
-    fn write_cdc_record(&mut self, rec: &TableStreamRecord) -> Result<()> {
-        self.u64(rec.table_id.0);
-        self.u64(rec.partition_id.0);
-        self.u64(rec.sequence);
-        self.u64(rec.timestamp_ms);
-        self.u8(cdc_event_kind_tag(rec.kind));
-        self.write_key(&rec.key)?;
-        self.opt(rec.old_image.as_ref(), Self::write_item)?;
-        self.opt(rec.new_image.as_ref(), Self::write_item)
-    }
-
-    fn write_poll_cdc_resp(&mut self, r: &PollCdcResp) -> Result<()> {
-        self.u8(RespTag::PollCdc as u8);
-        self.vec(&r.records, Self::write_cdc_record)?;
-        self.u64(r.high_watermark);
-        Ok(())
+    fn write_poll_cdc_resp(&mut self, tag: RespTag, r: &PollCdcResp) -> Result<()> {
+        self.u8(tag as u8);
+        self.write_poll_cdc_body(r, tag == RespTag::PollCdcV4)
     }
 
     fn write_metrics_resp(&mut self, m: &TableMetricsSnapshot) -> Result<()> {
@@ -369,7 +359,10 @@ impl Writer<'_> {
 }
 
 impl<'a> Reader<'a> {
-    pub(crate) fn read_rpc_resp(&mut self) -> Result<TableRpcResponse> {
+    pub(crate) fn read_rpc_resp(
+        &mut self,
+        version: Option<TableWireVersion>,
+    ) -> Result<TableRpcResponse> {
         match RespTag::decode(self.u8()?)? {
             RespTag::PutItem => Ok(TableRpcResponse::PutItem(PutItemResp {
                 attributes: self.read_opt_item_resp()?,
@@ -431,7 +424,13 @@ impl<'a> Reader<'a> {
             RespTag::PartitionRange => Ok(TableRpcResponse::PartitionRange(
                 self.read_validated_partition_resp()?,
             )),
-            RespTag::PollCdc => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_resp()?)),
+            RespTag::PollCdc if version == Some(TableWireVersion::V4) => {
+                Err(Error::backend_message(
+                    "CDC generation metadata unavailable until the table node supports table wire V4",
+                ))
+            }
+            RespTag::PollCdc => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(false)?)),
+            RespTag::PollCdcV4 => Ok(TableRpcResponse::PollCdc(self.read_poll_cdc_body(true)?)),
             RespTag::Metrics => Ok(TableRpcResponse::Metrics(self.read_metrics_resp()?)),
             RespTag::HybridQuery => Ok(TableRpcResponse::HybridQuery(
                 self.read_hybrid_query_resp()?,
@@ -551,26 +550,6 @@ impl<'a> Reader<'a> {
 
     // -- CDC & Telemetry responses -------------------------------------------
 
-    fn read_cdc_record(&mut self) -> Result<TableStreamRecord> {
-        Ok(TableStreamRecord {
-            table_id: TableId(self.u64()?),
-            partition_id: PartitionId(self.u64()?),
-            sequence: self.u64()?,
-            timestamp_ms: self.u64()?,
-            kind: cdc_event_kind_from_tag(self.u8()?)?,
-            key: self.read_key()?,
-            old_image: self.opt(Self::read_item)?,
-            new_image: self.opt(Self::read_item)?,
-        })
-    }
-
-    fn read_poll_cdc_resp(&mut self) -> Result<PollCdcResp> {
-        Ok(PollCdcResp {
-            records: self.vec(MAX_CDC_POLL_LIMIT, Self::read_cdc_record)?,
-            high_watermark: self.u64()?,
-        })
-    }
-
     fn read_metrics_resp(&mut self) -> Result<TableMetricsSnapshot> {
         Ok(TableMetricsSnapshot {
             table_id: TableId(self.u64()?),
@@ -595,15 +574,16 @@ mod tests {
                 TABLE_WIRE_MAGIC, TableWireVersion, decode_rpc_response, encode_rpc_response,
                 encode_rpc_response_versioned,
             },
-            dto::{BatchWriteOp, BatchWriteTableOps},
+            dto::{BatchWriteOp, BatchWriteTableOps, CdcEventKind, TableStreamRecord},
             dto_hybrid::{
                 ExecutionPath, HybridQueryResp, HybridScoredItem, MultiVectorQueryResp,
                 QueryPlanInfo, ScoredTableItem,
             },
             item::{AttributeValue, KeyScalar},
+            partition::PartitionId,
             schema::{
-                AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput, StreamSpecification,
-                StreamViewType,
+                AttributeType, KeyAttribute, KeySchema, ProvisionedThroughput, StreamGeneration,
+                StreamSpecification, StreamViewType,
             },
         },
     };
@@ -772,12 +752,13 @@ mod tests {
         assert_eq!(encode_rpc_response(&cv).unwrap(), cv_bytes);
         assert_eq!(decode_rpc_response(&cv_bytes).unwrap(), cv);
 
-        // PollCdc(empty, hwm=42): tag 16, records_len=0u32, hwm=42u64
+        // V4 PollCdc(empty, hwm=42): tag 25, records_len=0u32, hwm=42u64, generations_len=0u32
         let cdc_empty = TableRpcResponse::PollCdc(PollCdcResp {
             records: vec![],
             high_watermark: 42,
+            stream_generations: vec![],
         });
-        let cdc_bytes = frame(16, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42]);
+        let cdc_bytes = frame(25, &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 42, 0, 0, 0, 0]);
         assert_eq!(encode_rpc_response(&cdc_empty).unwrap(), cdc_bytes);
         assert_eq!(decode_rpc_response(&cdc_bytes).unwrap(), cdc_empty);
 
@@ -937,10 +918,11 @@ mod tests {
             (14, TableRpcResponse::DirectorySnapshot(dir)),
             (15, TableRpcResponse::PartitionRange(part)),
             (
-                16,
+                25,
                 TableRpcResponse::PollCdc(PollCdcResp {
                     records: cdc_records,
                     high_watermark: 3,
+                    stream_generations: vec![],
                 }),
             ),
             (
@@ -1005,7 +987,7 @@ mod tests {
             assert_eq!(encode_rpc_response(&decoded).unwrap(), encoded);
         }
 
-        // Cover every versioned schema/list wire tag (V1, V2, and V3) exhaustively.
+        // Cover every versioned schema/list and CDC wire tag.
         let versioned_cases: Vec<(TableWireVersion, u8, TableRpcResponse)> = vec![
             (
                 TableWireVersion::V1,
@@ -1037,6 +1019,39 @@ mod tests {
                 24,
                 TableRpcResponse::TableList(vec![v3_schema]),
             ),
+            (
+                TableWireVersion::V3,
+                16,
+                TableRpcResponse::PollCdc(PollCdcResp {
+                    records: vec![],
+                    high_watermark: 9,
+                    stream_generations: vec![],
+                }),
+            ),
+            (
+                TableWireVersion::V4,
+                25,
+                TableRpcResponse::PollCdc(PollCdcResp {
+                    records: vec![],
+                    high_watermark: 9,
+                    stream_generations: vec![
+                        StreamGeneration {
+                            label_ms: 1_700_000_000_001,
+                            view_type: StreamViewType::OldImage,
+                            enabled: false,
+                            activation_seq: 1,
+                            closure_seq: Some(4),
+                        },
+                        StreamGeneration {
+                            label_ms: 1_700_000_000_002,
+                            view_type: StreamViewType::NewAndOldImages,
+                            enabled: true,
+                            activation_seq: 7,
+                            closure_seq: None,
+                        },
+                    ],
+                }),
+            ),
         ];
         for (version, expected_tag, resp) in versioned_cases {
             seen_tags.insert(expected_tag);
@@ -1056,12 +1071,12 @@ mod tests {
             .filter(|&tag| RespTag::decode(tag).is_ok())
             .collect();
         assert_eq!(seen_tags, valid_tags);
-        assert_eq!(seen_tags.len(), 25);
+        assert_eq!(seen_tags.len(), 26);
     }
 
     #[test]
     fn corrupt_response_tags_and_cdc_kinds_are_rejected() {
-        assert!(decode_rpc_response(&frame(25, &[])).is_err());
+        assert!(decode_rpc_response(&frame(26, &[])).is_err());
         assert!(decode_rpc_response(&frame(255, &[])).is_err());
         assert!(decode_rpc_response(&frame(9, &[2])).is_err());
         assert!(decode_rpc_response(&frame(10, &[0])).is_err());

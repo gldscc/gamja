@@ -15,8 +15,9 @@ use contracts::table::{
     TableRpcRequest, TableRpcResponse, TableScanPort, TableSchema, TableSchemaUpdate, TableSpec,
     TableWireVersion, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
     VectorQueryReq, VectorQueryResp, VectorSearchPort, decode_ensure_platform_tables_reply,
-    decode_platform_rpc_response, decode_rpc_response, encode_ensure_platform_tables_request,
-    encode_platform_rpc_request_versioned, encode_rpc_request, encode_rpc_request_versioned,
+    decode_platform_rpc_response_versioned, decode_rpc_response, decode_rpc_response_versioned,
+    encode_ensure_platform_tables_request, encode_platform_rpc_request_versioned,
+    encode_rpc_request, encode_rpc_request_versioned,
 };
 use model::{Error, Result};
 use std::sync::Arc;
@@ -83,7 +84,11 @@ impl TableClient {
             };
             &fenced
         };
-        self.send_op_versioned(wire_req, TableWireVersion::V3)
+        let version = match req {
+            TableRpcRequest::PollCdc(_) => TableWireVersion::V4,
+            _ => TableWireVersion::V3,
+        };
+        self.send_op_versioned(wire_req, version)
     }
 
     fn send_op_versioned(
@@ -103,11 +108,11 @@ impl TableClient {
                 payload,
                 MAX_PLATFORM_WIRE_FRAME_BYTES,
             )?;
-            decode_platform_rpc_response(&raw)
+            decode_platform_rpc_response_versioned(&raw, version)
         } else {
             let payload = encode_rpc_request_versioned(wire_req, version)?;
             let raw = conn.raw_binary(table_wire::PATH_OP, payload, MAX_WIRE_FRAME_BYTES)?;
-            decode_rpc_response(&raw)
+            decode_rpc_response_versioned(&raw, version)
         }
     }
 

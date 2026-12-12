@@ -11,8 +11,8 @@ use crate::{
     error::{DynamoError, DynamoErrorCode},
 };
 use contracts::table::{
-    PartitionDirectorySnapshot, PartitionId, PartitionRange, TableBranchContext, TableId,
-    TablePort, TableScanPort, TableSchema,
+    PartitionDirectorySnapshot, PartitionId, PartitionRange, StreamConsumerPort,
+    TableBranchContext, TableId, TablePort, TableScanPort, TableSchema,
 };
 use parking_lot::Mutex;
 use std::{collections::BTreeMap, sync::Arc};
@@ -169,6 +169,14 @@ impl PartitionExecutor for PinnedSchemaExecutor {
     fn primary_scan_port(&self) -> std::result::Result<Arc<dyn TableScanPort>, DynamoError> {
         let port = self.inner.primary_scan_port()?;
         self.apply_scan_fences(port)
+    }
+
+    fn stream_port_for_partition(
+        &self,
+        table_id: TableId,
+        partition_id: PartitionId,
+    ) -> std::result::Result<Arc<dyn StreamConsumerPort>, DynamoError> {
+        self.inner.stream_port_for_partition(table_id, partition_id)
     }
 
     fn branch_port(&self) -> Option<&dyn TableBranchPort> {

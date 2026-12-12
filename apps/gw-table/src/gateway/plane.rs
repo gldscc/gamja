@@ -36,7 +36,11 @@ pub(crate) const fn classify_table_plane(op: TargetOp) -> PlaneClass {
         | TargetOp::TransactWriteItems
         | TargetOp::QueryVectors
         | TargetOp::HybridSearch
-        | TargetOp::MultiVectorSearch => PlaneClass::Data,
+        | TargetOp::MultiVectorSearch
+        | TargetOp::ListStreams
+        | TargetOp::DescribeStream
+        | TargetOp::GetShardIterator
+        | TargetOp::GetRecords => PlaneClass::Data,
     }
 }
 
@@ -109,6 +113,10 @@ mod tests {
             TargetOp::QueryVectors,
             TargetOp::HybridSearch,
             TargetOp::MultiVectorSearch,
+            TargetOp::ListStreams,
+            TargetOp::DescribeStream,
+            TargetOp::GetShardIterator,
+            TargetOp::GetRecords,
         ] {
             assert_eq!(classify_table_plane(op), PlaneClass::Data);
             assert_eq!(

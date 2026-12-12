@@ -47,14 +47,15 @@ pub use codec::{
     TableRpcResponse, TableWireVersion, decode_attribute_value, decode_attribute_value_with_limit,
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
     decode_partition_directory, decode_partition_range, decode_platform_rpc_request,
-    decode_platform_rpc_response, decode_rpc_request, decode_rpc_response, decode_table_schema,
+    decode_platform_rpc_response, decode_platform_rpc_response_versioned, decode_rpc_request,
+    decode_rpc_response, decode_rpc_response_versioned, decode_table_schema,
     decode_transact_action, encode_attribute_value, encode_ensure_platform_tables_reply,
     encode_ensure_platform_tables_request, encode_item_into, encode_item_into_with_limit,
     encode_partition_directory, encode_partition_range, encode_platform_rpc_request,
     encode_platform_rpc_request_versioned, encode_platform_rpc_response,
     encode_platform_rpc_response_versioned, encode_rpc_request, encode_rpc_request_versioned,
     encode_rpc_response, encode_rpc_response_versioned, encode_table_schema,
-    encode_transact_action_into, hash_transact_write_req,
+    encode_transact_action_into, encoded_cdc_record_wire_bytes, hash_transact_write_req,
 };
 pub use conflict::{
     ConditionCheck, PARTITION_OUT_OF_SPLIT_RANGE, TABLE_ID_CONFLICT, TableConflict,
@@ -98,7 +99,7 @@ pub use item::{
     MAX_ITEM_ATTR_NAME_BYTES, MAX_ITEM_BYTES, MAX_MULTI_VECTOR_DIM, MAX_MULTI_VECTOR_TOKENS,
     MAX_NUMBER_EXPONENT, MAX_NUMBER_STR_BYTES, MAX_PARTITION_KEY_BYTES, MAX_PLATFORM_ITEM_BYTES,
     MAX_SORT_KEY_BYTES, MAX_SPARSE_TERMS, TableKey, cmp_number_str, encode_canonical_number,
-    validate_item, validate_item_with_limit,
+    validate_item, validate_item_with_limit, validated_item_bytes,
 };
 pub use key_cond::extract_key_condition_pk_value_token;
 pub use order_key::{encode_escaped_bytes, ordered_f64, ordered_i64};
@@ -117,15 +118,15 @@ pub use schema::{
     KeySchema, LocalSecondaryIndex, MAX_BOUNDARY_BYTES, MAX_ENSURE_PLATFORM_TABLES,
     MAX_GENERATION_FINGERPRINT_BYTES, MAX_GSIS_PER_TABLE, MAX_LSIS_PER_TABLE,
     MAX_MULTI_VECTOR_DIMENSION, MAX_MULTIVEC_IDX, MAX_PARTITIONS_PER_TABLE, MAX_PAYLOAD_IDX,
-    MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SPARSE_IDX, MAX_TABLE_NAME_BYTES,
-    MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MAX_VECTOR_NLIST, MultiVectorIndexSpec,
-    PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec, PlatformService, Projection,
-    ProvisionedThroughput, QuantizationKind, SparseIndexSpec, SparseMetric, SparseTokenizerMode,
-    StreamSpecification, StreamViewType, TABLE_GENERATION_MAGIC, TableGeneration, TableId,
-    TableName, TableOwnership, TableSchema, TableSchemaUpdate, TableSpec, TtlSpec,
-    VectorCompression, VectorIndexSpec, allocate_table_incarnation, is_platform_table_name,
-    platform_table_arn, validate_platform_table_name, validate_table_selector,
-    validate_table_selector_str,
+    MAX_PROJECTION_ATTRS, MAX_SCHEMA_ATTR_NAME_BYTES, MAX_SPARSE_IDX, MAX_STREAM_GENERATIONS,
+    MAX_TABLE_NAME_BYTES, MAX_VECTOR_DIMENSION, MAX_VECTOR_IDX, MAX_VECTOR_NLIST,
+    MultiVectorIndexSpec, PLATFORM_TABLE_PREFIX, PayloadFieldType, PayloadIndexSpec,
+    PlatformService, Projection, ProvisionedThroughput, QuantizationKind, SparseIndexSpec,
+    SparseMetric, SparseTokenizerMode, StreamGeneration, StreamSpecification, StreamViewType,
+    TABLE_GENERATION_MAGIC, TableGeneration, TableId, TableName, TableOwnership, TableSchema,
+    TableSchemaUpdate, TableSpec, TtlSpec, VectorCompression, VectorIndexSpec,
+    allocate_table_incarnation, format_stream_label, is_platform_table_name, platform_table_arn,
+    validate_platform_table_name, validate_table_selector, validate_table_selector_str,
 };
 pub use telemetry::TableTelemetrySummary;
 pub use tkv1::{

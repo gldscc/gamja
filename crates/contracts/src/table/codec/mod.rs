@@ -1,5 +1,6 @@
 //! Compact deterministic binary wire codecs (`GJTB01`) for internal `:7000` Table RPCs.
 
+mod cdc;
 mod hybrid;
 mod platform;
 mod req_dec;
@@ -7,15 +8,17 @@ mod req_enc;
 mod resp;
 mod schema;
 
+pub use cdc::encoded_cdc_record_wire_bytes;
 pub use platform::{
     decode_ensure_platform_tables_reply, decode_ensure_platform_tables_request,
-    decode_platform_rpc_request, decode_platform_rpc_response, encode_ensure_platform_tables_reply,
+    decode_platform_rpc_request, decode_platform_rpc_response,
+    decode_platform_rpc_response_versioned, encode_ensure_platform_tables_reply,
     encode_ensure_platform_tables_request, encode_platform_rpc_request,
     encode_platform_rpc_request_versioned, encode_platform_rpc_response,
     encode_platform_rpc_response_versioned,
 };
 pub use req_enc::{TableWireVersion, encode_rpc_request_versioned};
-pub use resp::encode_rpc_response_versioned;
+pub use resp::{decode_rpc_response, decode_rpc_response_versioned, encode_rpc_response_versioned};
 
 use super::{
     dto::{
@@ -305,10 +308,6 @@ pub fn decode_rpc_request(bytes: &[u8]) -> Result<TableRpcRequest> {
 
 pub fn encode_rpc_response(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_framed(FrameKind::RpcResponse, |w| w.write_rpc_resp(resp))
-}
-
-pub fn decode_rpc_response(bytes: &[u8]) -> Result<TableRpcResponse> {
-    decode_framed(bytes, FrameKind::RpcResponse, |r| r.read_rpc_resp())
 }
 
 const fn frame_cap_for_item_limit(max_item_bytes: usize) -> usize {

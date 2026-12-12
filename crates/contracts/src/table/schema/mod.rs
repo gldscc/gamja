@@ -29,7 +29,10 @@ pub use platform::{
     EnsuredPlatformTable, MAX_ENSURE_PLATFORM_TABLES, PLATFORM_TABLE_PREFIX, PlatformService,
     TableOwnership, is_platform_table_name, platform_table_arn, validate_platform_table_name,
 };
-pub use stream::{StreamSpecification, StreamViewType, TableSchemaUpdate};
+pub use stream::{
+    MAX_STREAM_GENERATIONS, StreamGeneration, StreamSpecification, StreamViewType,
+    TableSchemaUpdate, format_stream_label,
+};
 pub use table_def::{
     MAX_GENERATION_FINGERPRINT_BYTES, ProvisionedThroughput, TABLE_GENERATION_MAGIC,
     TableGeneration, TableSchema, TtlSpec, allocate_table_incarnation,

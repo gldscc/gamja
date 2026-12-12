@@ -88,6 +88,10 @@ pub mod dynamodb {
     pub const BATCH_WRITE_ITEM: &str = "dynamodb:BatchWriteItem";
     pub const TRANSACT_GET_ITEMS: &str = "dynamodb:TransactGetItems";
     pub const TRANSACT_WRITE_ITEMS: &str = "dynamodb:TransactWriteItems";
+    pub const LIST_STREAMS: &str = "dynamodb:ListStreams";
+    pub const DESCRIBE_STREAM: &str = "dynamodb:DescribeStream";
+    pub const GET_SHARD_ITERATOR: &str = "dynamodb:GetShardIterator";
+    pub const GET_RECORDS: &str = "dynamodb:GetRecords";
 }
 
 /// Canonical internal SPIFFE mTLS peer-to-peer RPC actions.

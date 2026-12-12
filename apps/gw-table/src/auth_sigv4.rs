@@ -33,6 +33,7 @@ const ALLOWED_SERVICES: &[&str] = &["dynamodb", "gamjavector"];
 pub struct AuthIdentity {
     pub access_key: String,
     pub principal: String,
+    pub namespace: String,
 }
 
 /// Optional per-request context passed to `SigV4Verifier` for lazy `LeadingKeys` / network conditions.
@@ -199,8 +200,88 @@ impl SigV4Verifier {
             .await
             .map_err(map_gateway_error)?;
 
+        let namespace = verified.namespace().to_owned();
         Ok(AuthIdentity {
             access_key: verified.access_key,
+            namespace,
+            principal: verified.session.credential.principal,
+        })
+    }
+
+    /// Verify SigV4 and authorize `action` against an explicit canonical `resource_arn`
+    /// (used by DynamoDB Streams operations targeting stream ARNs).
+    pub async fn verify_and_authorize_resource_arn_ctx(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        resource_arn: String,
+        is_write: bool,
+        ctx: &TableAuthContext<'_>,
+    ) -> Result<AuthIdentity, DynamoError> {
+        let now_secs = model::time::now_secs();
+        let verified = self
+            .inner
+            .verify_session_at_with_freshness(
+                request,
+                QuarantineMode::WriteOrConfiguredReads { is_write },
+                now_secs,
+                ctx.freshness,
+            )
+            .await
+            .map_err(map_gateway_error)?;
+
+        self.inner
+            .authorize_session_with_loader_freshness::<fn(&ContextNeeds) -> model::Result<LazyResourceContext>>(
+                &verified,
+                SigV4AuthzInput {
+                    passed_to_service: None,
+                    source_arn: None,
+                    source_account: None,
+                    action: action.to_owned(),
+                    resource_arn,
+                    resource_policy_json: None,
+                    resource_policy_namespace: None,
+                    transport: FrontDoorTransport::resolved(ctx.source_ip, ctx.secure_transport),
+                    deny_message: "caller policy denies requested table stream operation",
+                    request_id: ctx.request_id,
+                },
+                None,
+                ctx.freshness,
+            )
+            .await
+            .map_err(map_gateway_error)?;
+
+        let namespace = verified.namespace().to_owned();
+        Ok(AuthIdentity {
+            access_key: verified.access_key,
+            namespace,
+            principal: verified.session.credential.principal,
+        })
+    }
+
+    /// Verify SigV4 authentication without policy evaluation (used to prevent unauthenticated
+    /// error-oracle responses when a caller supplies a malformed or tampered stream token).
+    pub async fn verify_session_only_ctx(
+        &self,
+        request: SigV4Request<'_>,
+        is_write: bool,
+        ctx: &TableAuthContext<'_>,
+    ) -> Result<AuthIdentity, DynamoError> {
+        let now_secs = model::time::now_secs();
+        let verified = self
+            .inner
+            .verify_session_at_with_freshness(
+                request,
+                QuarantineMode::WriteOrConfiguredReads { is_write },
+                now_secs,
+                ctx.freshness,
+            )
+            .await
+            .map_err(map_gateway_error)?;
+        let namespace = verified.namespace().to_owned();
+        Ok(AuthIdentity {
+            access_key: verified.access_key,
+            namespace,
             principal: verified.session.credential.principal,
         })
     }

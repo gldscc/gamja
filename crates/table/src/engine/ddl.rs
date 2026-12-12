@@ -5,7 +5,7 @@ use crate::{
         TableEngine, WriteContext, WriteOpKind,
         codec::{self, TableCounters},
         schema_cache::{global_table_generation_key, global_table_id_key, global_table_name_key},
-        store_io, write_tx,
+        store_io, stream_gen, write_tx,
     },
     keys::{self, ColdManifestKind},
 };
@@ -146,6 +146,15 @@ impl TableEngine {
                 tx.put(&local_schema_key, &encoded)?;
                 tx.put(&counters_key, &counters_bytes)?;
                 tx.put(&split_key, &split_bytes)?;
+                if schema.stream_enabled() {
+                    stream_gen::record_stream_transition_tx(
+                        tx,
+                        schema.id,
+                        None,
+                        schema.stream_specification.as_ref(),
+                        (self.now_ms)(),
+                    )?;
+                }
                 // #889: the id watermark advances in the same commit that installs the table, so
                 // the embedded `TableIdCatalog` never mints this id again, even after a drop.
                 let watermark = match tx.get(&watermark_key)? {
@@ -225,6 +234,15 @@ impl TableEngine {
         let (_, pending) = self.run_write_tx_locked_deferred(table_id, &ctx, |tx| {
             tx.put(&global_key, &encoded)?;
             tx.put(&local_key, &encoded)?;
+            if current.stream_specification != next.stream_specification {
+                stream_gen::record_stream_transition_tx(
+                    tx,
+                    table_id,
+                    current.stream_specification.as_ref(),
+                    next.stream_specification.as_ref(),
+                    (self.now_ms)(),
+                )?;
+            }
             Ok(())
         })?;
         let commit_gen = self.store.generation()?;

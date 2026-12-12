@@ -27,6 +27,9 @@ pub enum DynamoErrorCode {
     AccessDeniedException,
     UnrecognizedClientException,
     InvalidSignatureException,
+    ExpiredIteratorException,
+    TrimmedDataAccessException,
+    LimitExceededException,
     InternalServerError,
 }
 
@@ -47,6 +50,9 @@ impl DynamoErrorCode {
             Self::AccessDeniedException => "AccessDeniedException",
             Self::UnrecognizedClientException => "UnrecognizedClientException",
             Self::InvalidSignatureException => "InvalidSignatureException",
+            Self::ExpiredIteratorException => "ExpiredIteratorException",
+            Self::TrimmedDataAccessException => "TrimmedDataAccessException",
+            Self::LimitExceededException => "LimitExceededException",
             Self::InternalServerError => "InternalServerError",
         }
     }

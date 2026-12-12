@@ -191,6 +191,10 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
         false,
         DDB_ITEM_KEYS,
     ),
+    spec(dynamodb::LIST_STREAMS, "account", true, &[]),
+    spec(dynamodb::DESCRIBE_STREAM, "table", true, &[]),
+    spec(dynamodb::GET_SHARD_ITERATOR, "table", true, &[]),
+    spec(dynamodb::GET_RECORDS, "table", true, &[]),
     // vector + gamjavector
     spec(vector::QUERY, "index", true, &[]),
     spec(vector::QUERY_VECTORS, "index", true, &[]),

@@ -477,6 +477,10 @@ fn encode_rpc_response_v3(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_rpc_response_versioned(resp, TableWireVersion::V3)
 }
 
+fn encode_rpc_response_v4(resp: &TableRpcResponse) -> Result<Vec<u8>> {
+    encode_rpc_response_versioned(resp, TableWireVersion::V4)
+}
+
 fn encode_rpc_response_v2(resp: &TableRpcResponse) -> Result<Vec<u8>> {
     encode_rpc_response_versioned(resp, TableWireVersion::V2)
 }
@@ -489,7 +493,7 @@ fn dispatch_op(
     wire_version: TableWireVersion,
 ) -> Result<Vec<u8>> {
     let req = decode_rpc_request(bytes)?;
-    if wire_version != TableWireVersion::V3
+    if !wire_version.supports_stream_schema()
         && (matches!(
             req.unwrap_fenced(),
             TableRpcRequest::UpdateTableSchema { .. }
@@ -504,6 +508,7 @@ fn dispatch_op(
         TableWireVersion::V1 => encode_rpc_response_v1,
         TableWireVersion::V2 => encode_rpc_response_v2,
         TableWireVersion::V3 => encode_rpc_response_v3,
+        TableWireVersion::V4 => encode_rpc_response_v4,
     };
     exec_rpc_request(services, role, req, metrics, false, encode_resp)
 }

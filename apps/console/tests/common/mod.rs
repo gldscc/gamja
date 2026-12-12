@@ -1374,7 +1374,7 @@ impl PartitionDirectoryPort for MockTableService {
     }
 }
 impl StreamConsumerPort for MockTableService {
-    ret_stub! { fn poll_cdc(&PollCdcReq) -> Result<PollCdcResp> = PollCdcResp { records: vec![], high_watermark: 0 }; }
+    ret_stub! { fn poll_cdc(&PollCdcReq) -> Result<PollCdcResp> = PollCdcResp { records: vec![], high_watermark: 0, stream_generations: vec![] }; }
 }
 
 pub fn principal_hook_tag(p: &str) -> String {
