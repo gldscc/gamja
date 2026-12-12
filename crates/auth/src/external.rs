@@ -100,6 +100,7 @@ fn redact_saml(cfg: &SamlConfig) -> RedactedSamlSnapshot {
     let SamlCore {
         entity_id,
         sso_url,
+        request_binding,
         sp_entity_id,
         groups_attribute,
         roles_attribute,
@@ -111,6 +112,7 @@ fn redact_saml(cfg: &SamlConfig) -> RedactedSamlSnapshot {
         core: SamlCore {
             entity_id: entity_id.clone(),
             sso_url: sso_url.clone(),
+            request_binding: *request_binding,
             sp_entity_id: sp_entity_id.clone(),
             groups_attribute: groups_attribute.clone(),
             roles_attribute: roles_attribute.clone(),
@@ -306,23 +308,28 @@ pub fn parse_saml_idp_metadata_xml(
         Error::InvalidArgument("SAML metadata missing IDPSSODescriptor".into()),
     )?;
 
-    let mut sso_url: Option<String> = None;
-    for el in idp_sso.children_elements() {
-        if el.local == "SingleSignOnService"
-            && let Some(loc) = el.attr("Location").map(str::trim).filter(|s| !s.is_empty())
-        {
-            let binding = el.attr("Binding").unwrap_or("");
-            if binding.contains("HTTP-Redirect") || sso_url.is_none() {
-                sso_url = Some(loc.to_owned());
-                if binding.contains("HTTP-Redirect") {
-                    break;
-                }
-            }
-        }
-    }
-    let sso_url = sso_url.ok_or(Error::InvalidArgument(
-        "SAML metadata missing SingleSignOnService Location".into(),
-    ))?;
+    let (service, binding) = idp_sso
+        .children_elements()
+        .filter(|el| el.local == "SingleSignOnService")
+        .find_map(|el| {
+            Some((
+                el,
+                crate::SamlRequestBinding::from_metadata(el.attr("Binding")?)?,
+            ))
+        })
+        .ok_or_else(|| {
+            Error::InvalidArgument(
+                "SAML metadata requires a SingleSignOnService with HTTP-Redirect binding".into(),
+            )
+        })?;
+    let sso_url = service
+        .attr("Location")
+        .filter(|loc| !loc.is_empty())
+        .ok_or_else(|| {
+            Error::InvalidArgument(
+                "SAML metadata missing HTTP-Redirect SingleSignOnService Location".into(),
+            )
+        })?;
 
     let cert_b64 = STANDARD.encode(signing_certificate(idp_sso)?);
     let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
@@ -334,7 +341,7 @@ pub fn parse_saml_idp_metadata_xml(
     }
     pem.push_str("-----END CERTIFICATE-----\n");
 
-    let mut core = crate::SamlCore::new(entity_id, sso_url);
+    let mut core = SamlCore::with_binding(entity_id, sso_url.to_owned(), binding);
     core.sp_entity_id = sp_entity_id.filter(|s| !s.trim().is_empty());
     let cfg = SamlConfig {
         core,
