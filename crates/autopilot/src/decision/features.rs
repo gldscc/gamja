@@ -61,21 +61,23 @@ impl ClusterFeatureVector {
             ..Self::default()
         };
 
-        features.merge_json(&alert.details);
+        let mut has_latency = features.merge_json(&alert.details);
 
         if let Some(bundle) = evidence {
             for item in &bundle.items {
                 if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&item.summary) {
-                    features.merge_json(&parsed);
+                    has_latency |= features.merge_json(&parsed);
                 }
             }
         }
 
         if let Some(snap) = snapshot {
-            features.merge_json(snap);
+            has_latency |= features.merge_json(snap);
         }
 
-        features.apply_summary_fallbacks(&alert.summary);
+        if !has_latency {
+            features.p99_latency_ms = parse_latency_hint_ms(&alert.summary).unwrap_or_default();
+        }
         features.max_disk_pressure_pct = features.max_disk_pressure_pct.min(100);
         features.max_mem_pressure_pct = features.max_mem_pressure_pct.min(100);
         features.scrub_lag_pct = features.scrub_lag_pct.min(100);
@@ -83,9 +85,10 @@ impl ClusterFeatureVector {
     }
 
     /// Merge numeric telemetry and placement identifiers from an arbitrary JSON object.
-    pub fn merge_json(&mut self, value: &serde_json::Value) {
+    /// Returns whether this input supplied a numeric latency, including zero.
+    pub fn merge_json(&mut self, value: &serde_json::Value) -> bool {
         let Some(obj) = value.as_object() else {
-            return;
+            return false;
         };
 
         if let Some(v) = read_u32(obj, &["degraded_nodes", "degraded_count"]) {
@@ -110,10 +113,11 @@ impl ClusterFeatureVector {
         ) {
             self.max_mem_pressure_pct = self.max_mem_pressure_pct.max(v.min(100));
         }
-        if let Some(v) = read_u64(
+        let latency = read_u64(
             obj,
             &["p99_latency_ms", "nvme_p99_ms", "latency_p99_ms", "p99_ms"],
-        ) {
+        );
+        if let Some(v) = latency {
             self.p99_latency_ms = self.p99_latency_ms.max(v);
         }
         if let Some(v) = read_u64(obj, &["credit_stalls", "io_credit_stalls", "stalls"]) {
@@ -180,12 +184,13 @@ impl ClusterFeatureVector {
             || (self.extension_mutated_ops > 0 && (self.overwrite_ops > 0 || self.delete_ops > 0));
 
         self.merge_disk_and_mem_ratios(obj);
-        self.merge_nodes_array(obj.get("nodes").or_else(|| obj.get("agents")));
+        let node_latency = self.merge_nodes_array(obj.get("nodes").or_else(|| obj.get("agents")));
         self.merge_groups_array(
             obj.get("replica_groups")
                 .or_else(|| obj.get("matching_groups")),
         );
         self.merge_scrub_array(obj.get("scrub"));
+        latency.is_some() || node_latency
     }
 
     fn merge_disk_and_mem_ratios(&mut self, obj: &serde_json::Map<String, serde_json::Value>) {
@@ -207,10 +212,11 @@ impl ClusterFeatureVector {
         }
     }
 
-    fn merge_nodes_array(&mut self, maybe_arr: Option<&serde_json::Value>) {
+    fn merge_nodes_array(&mut self, maybe_arr: Option<&serde_json::Value>) -> bool {
         let Some(arr) = maybe_arr.and_then(|v| v.as_array()) else {
-            return;
+            return false;
         };
+        let mut has_latency = false;
         let mut degraded = 0u32;
         let mut offline = 0u32;
         for entry in arr {
@@ -219,6 +225,7 @@ impl ClusterFeatureVector {
             };
             self.merge_disk_and_mem_ratios(node);
             if let Some(v) = read_u64(node, &["p99_latency_ms", "nvme_p99_ms"]) {
+                has_latency = true;
                 self.p99_latency_ms = self.p99_latency_ms.max(v);
             }
             if let Some(v) = read_u64(node, &["credit_stalls", "stalls"]) {
@@ -239,6 +246,7 @@ impl ClusterFeatureVector {
         }
         self.degraded_nodes = self.degraded_nodes.max(degraded);
         self.offline_nodes = self.offline_nodes.max(offline);
+        has_latency
     }
 
     fn merge_groups_array(&mut self, maybe_arr: Option<&serde_json::Value>) {
@@ -284,14 +292,6 @@ impl ClusterFeatureVector {
             }
         }
     }
-
-    fn apply_summary_fallbacks(&mut self, summary: &str) {
-        if self.p99_latency_ms == 0
-            && let Some(ms) = parse_latency_hint_ms(summary)
-        {
-            self.p99_latency_ms = ms;
-        }
-    }
 }
 
 fn normalize_kind(raw: &str) -> String {
@@ -334,17 +334,25 @@ fn read_u32(obj: &serde_json::Map<String, serde_json::Value>, keys: &[&str]) -> 
 }
 
 fn parse_latency_hint_ms(summary: &str) -> Option<u64> {
-    let lower = summary.to_ascii_lowercase();
-    if !lower.contains("p99") && !lower.contains("latency") {
-        return None;
-    }
-    for token in lower.split_whitespace() {
-        let trimmed = token.trim_matches(|c: char| !c.is_ascii_alphanumeric());
-        if let Some(num_part) = trimmed.strip_suffix("ms")
-            && let Ok(ms) = num_part.parse::<u64>()
-        {
-            return Some(ms);
+    // Only a label immediately followed by a duration (e.g. "p99 > 200ms")
+    // can supply latency. Any intervening word cancels the pending label.
+    let mut labeled = false;
+    for token in summary.split(|c: char| c.is_whitespace() || matches!(c, ':' | '=' | '>' | '<')) {
+        if token.is_empty() {
+            continue;
         }
+        if labeled {
+            let value = token.trim_end_matches([',', '.', ';', ')', ']']);
+            if let Some((digits, unit)) = value.split_at_checked(value.len().saturating_sub(2))
+                && unit.eq_ignore_ascii_case("ms")
+                && digits.bytes().all(|b| b.is_ascii_digit())
+                && let Ok(ms) = digits.parse::<u64>()
+            {
+                return Some(ms);
+            }
+        }
+        let label = token.trim_start_matches(['(', '[']);
+        labeled = label.eq_ignore_ascii_case("p99") || label.eq_ignore_ascii_case("latency");
     }
     None
 }
@@ -366,6 +374,48 @@ mod tests {
             timestamp_ms: 1_700_000_000_000,
             summary: "s".into(),
             details,
+        }
+    }
+
+    #[test]
+    fn latency_requires_an_adjacent_metric_label() {
+        for (summary, expected) in [
+            ("retry 5ms p99 180ms", 180),
+            ("retry 350ms latency 5ms", 5),
+            ("nvme0 P99 > 200ms", 200),
+            ("(Latency: 100MS), retry 2ms", 100),
+            ("p99=99ms", 99),
+            ("p99 unavailable retry 240ms", 0),
+            ("retry 240ms p99", 0),
+            ("p999 240ms nonlatency 120ms", 0),
+            ("p99 -180ms latency 1.2ms", 0),
+            ("p99 18446744073709551616ms retry 200ms", 0),
+            ("p99 3s latency:180ms", 180),
+        ] {
+            let mut alert = mk_alert("node", "sample", json!({}));
+            alert.summary = summary.into();
+            let features = ClusterFeatureVector::extract(&alert, None, None);
+            assert_eq!(features.p99_latency_ms, expected, "{summary}");
+        }
+    }
+
+    #[test]
+    fn numeric_latency_precedes_summary_even_when_zero() {
+        let mut alert = mk_alert("node", "sample", json!({"p99_ms": 42}));
+        alert.summary = "retry 5ms p99 180ms".into();
+        assert_eq!(
+            ClusterFeatureVector::extract(&alert, None, None).p99_latency_ms,
+            42
+        );
+        alert.details = json!({});
+        for snapshot in [
+            json!({"latency_p99_ms": 0}),
+            json!({"nodes":[{"nvme_p99_ms": 0}]}),
+        ] {
+            assert_eq!(
+                ClusterFeatureVector::extract(&alert, None, Some(&snapshot)).p99_latency_ms,
+                0
+            );
         }
     }
 
