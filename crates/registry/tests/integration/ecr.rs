@@ -308,7 +308,7 @@ async fn ecr_standalone_get_authorization_token_fails_closed() {
 }
 
 #[tokio::test]
-async fn ecr_delete_repository_enforces_not_empty_and_zero_residual_force_cleanup() {
+async fn ecr_delete_repository_removes_catalog_but_retains_staging_ownership() {
     let dir = tempdir().unwrap();
     let p = pool(&dir.path().join("ecr-delete.img"));
     let srv = Running::start(&p).await;
@@ -364,7 +364,7 @@ async fn ecr_delete_repository_enforces_not_empty_and_zero_residual_force_cleanu
     let put_ref = srv.put_manifest("cleanup/app", &ref_d, &ref_m).await;
     assert_eq!(put_ref.status, 201);
 
-    // Also stage an upload session and a manifest-gc marker to prove force delete leaves 0 residuals.
+    // Also stage an upload session and a manifest-gc marker to distinguish private ownership from catalog cleanup.
     let _upload_loc = srv.begin("cleanup/app").await;
     let gc_tid = srv
         .tables
@@ -473,7 +473,7 @@ async fn ecr_delete_repository_enforces_not_empty_and_zero_residual_force_cleanu
             "record_kind",
             "upload",
         ),
-        0
+        1
     );
 
     // Deleting again returns RepositoryNotFoundException.
@@ -955,7 +955,7 @@ async fn ecr_and_oci_immutable_tag_enforcement_cross_protocol_and_concurrent() {
 }
 
 #[tokio::test]
-async fn ecr_force_delete_paginates_uploads_beyond_max_query_limit() {
+async fn ecr_force_delete_preserves_ambiguous_uploads_beyond_max_query_limit() {
     let dir = tempdir().unwrap();
     let p = pool(&dir.path().join("ecr-delete-paginated-uploads.img"));
     let srv = Running::start(&p).await;
@@ -1083,11 +1083,11 @@ async fn ecr_force_delete_paginates_uploads_beyond_max_query_limit() {
             .is_some()
     };
 
-    // Every upload row and marker belonging to `target/app` on page 2 must be deleted.
-    assert!(!has_row("upload", target_id));
-    assert!(!has_row("part", &target_part_sk));
-    assert!(!has_row("gc", target_id));
-    assert!(!has_row("expiry", &target_expiry_sk));
+    // Name-only legacy metadata cannot prove ownership. Keep all evidence.
+    assert!(has_row("upload", target_id));
+    assert!(has_row("part", &target_part_sk));
+    assert!(has_row("gc", target_id));
+    assert!(has_row("expiry", &target_expiry_sk));
 
     // Unrelated repository uploads remain intact.
     assert!(has_row("upload", "0000-0000"));
