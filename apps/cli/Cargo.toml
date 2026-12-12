@@ -22,6 +22,9 @@ tokio = { workspace = true, features = ["rt"] }
 zeroize.workspace = true
 zstd = { workspace = true, features = ["rust-backend"] }
 
+[target.'cfg(unix)'.dependencies]
+rustix = { workspace = true, features = ["fs"] }
+
 [dev-dependencies]
 contracts = { path = "../../crates/contracts", features = ["object", "files", "block", "table", "control", "test-support"] }
 pool = { path = "../../crates/pool", features = ["test-raw-store"] }

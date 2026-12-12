@@ -17,7 +17,11 @@ pub(super) fn handle_scan(
 ) -> Result<Value, DynamoError> {
     let branch_ctx = crate::branch::parse_table_branch_context(body, false)?;
     let obj = as_obj(body, "Scan")?;
-    let schema = executor.resolve_schema(require_table_name(body)?)?;
+    let table_name = require_table_name(body)?;
+    let schema = match &branch_ctx {
+        Some(ctx) => executor.resolve_branch_schema(table_name, ctx)?,
+        None => executor.resolve_schema(table_name)?,
+    };
     let consistent_read = obj
         .get("ConsistentRead")
         .and_then(Value::as_bool)

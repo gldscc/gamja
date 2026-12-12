@@ -53,6 +53,7 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
             "{}:{}",
             config.nfs_public_host, config.nfs_public_port
         )),
+        rdb: config.rdb_endpoint.clone(),
     };
     let hooks = Arc::new(HooksClient::new(
         core.controller.clone(),
@@ -74,6 +75,11 @@ fn build_user_ops(config: &ConsoleConfig, core: &ConsoleCore) -> Result<UserOpsS
             .registry_view
             .as_ref()
             .map(|v| Arc::clone(v) as _),
+    )
+    .with_rdb_config(
+        config.rdb_endpoint.clone(),
+        config.rdb_region.as_deref().unwrap_or("us-east-1"),
+        config.allow_insecure_loopback,
     ))
 }
 

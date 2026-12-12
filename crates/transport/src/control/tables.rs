@@ -3,8 +3,8 @@
 use crate::control::ControllerClient;
 use contracts::table::{
     CompactVectorsReq, CompactVectorsResp, MAX_PARTITIONS_PER_TABLE, PartitionDirectorySnapshot,
-    PartitionId, PartitionRange, TableId, TableName, TableSchema, TableSchemaAuthority,
-    TableSchemaUpdate, TableSpec, validate_table_selector,
+    PartitionId, PartitionRange, TableGeneration, TableId, TableName, TableSchema,
+    TableSchemaAuthority, TableSchemaUpdate, TableSpec, validate_table_selector,
 };
 use model::{Error, Result};
 use serde::{Deserialize, Serialize};
@@ -262,6 +262,83 @@ impl UpdateTableSchemaRequest {
     }
 }
 
+/// Internal generation-owner request to create an unbound hidden generation table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CreateGenerationTableRequest {
+    pub spec: TableSpec,
+    pub generation: TableGeneration,
+    #[serde(default = "default_initial_partitions")]
+    pub initial_partitions: usize,
+}
+
+impl CreateGenerationTableRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.spec.validate()?;
+        self.generation.validate()?;
+        if self.initial_partitions == 0 || self.initial_partitions > MAX_PARTITIONS_PER_TABLE {
+            return Err(Error::InvalidArgument(
+                "initial_partitions must be within 1..=4096".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Internal generation-owner CAS request swapping `table_name: expected_old_table_id -> new_table_id`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapTableGenerationRequest {
+    pub table_name: String,
+    pub expected_old_table_id: TableId,
+    pub new_table_id: TableId,
+}
+
+impl SwapTableGenerationRequest {
+    pub fn validate(&self) -> Result<()> {
+        TableName::validate_str(&self.table_name)?;
+        self.expected_old_table_id.validate()?;
+        self.new_table_id.validate()?;
+        if self.expected_old_table_id == self.new_table_id {
+            return Err(Error::InvalidArgument(
+                "generation swap requires distinct old and new TableIds".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SwapTableGenerationReply {
+    pub schema: TableSchema,
+    pub directory: PartitionDirectorySnapshot,
+    pub retired_table_id: TableId,
+}
+
+/// Internal generation-owner request to drop an unbound (staging or retired) generation table.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DropGenerationTableRequest {
+    pub table_id: TableId,
+}
+
+impl DropGenerationTableRequest {
+    pub fn validate(&self) -> Result<()> {
+        self.table_id.validate()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DropGenerationTableReply {
+    pub table_id: TableId,
+    pub dropped: bool,
+}
+
+pub const CREATE_GENERATION_TABLE_PATH: &str = "/v1/ctrl/tables/generation/create";
+pub const SWAP_TABLE_GENERATION_PATH: &str = "/v1/ctrl/tables/generation/swap";
+pub const DROP_GENERATION_TABLE_PATH: &str = "/v1/ctrl/tables/generation/drop";
 impl ControllerClient {
     pub fn update_table_schema(
         &self,
@@ -315,6 +392,30 @@ impl ControllerClient {
             request,
             Some(Duration::from_secs(30)),
         )
+    }
+
+    pub fn create_generation_table(
+        &self,
+        request: &CreateGenerationTableRequest,
+    ) -> Result<CreateTableReply> {
+        request.validate()?;
+        self.post_json(CREATE_GENERATION_TABLE_PATH, request, None)
+    }
+
+    pub fn swap_table_generation(
+        &self,
+        request: &SwapTableGenerationRequest,
+    ) -> Result<SwapTableGenerationReply> {
+        request.validate()?;
+        self.post_json(SWAP_TABLE_GENERATION_PATH, request, None)
+    }
+
+    pub fn drop_generation_table(
+        &self,
+        request: &DropGenerationTableRequest,
+    ) -> Result<DropGenerationTableReply> {
+        request.validate()?;
+        self.post_json(DROP_GENERATION_TABLE_PATH, request, None)
     }
 }
 

@@ -1,4 +1,4 @@
-use super::UpsertPrecondition;
+use super::{UpsertPrecondition, catalog_port::AutoRagCatalogPort};
 use crate::{runtime::microstore_routing::MicroStoreTableRouter, table_runtime::TableRuntime};
 use arc_swap::ArcSwapOption;
 use contracts::{
@@ -8,7 +8,7 @@ use contracts::{
             AutoRagDlqReplayReport, AutoRagQueueStats as WireQueueStats, AutoRagRpcReq,
             AutoRagRpcResp, MAX_AUTORAG_STATUS_BATCH,
         },
-        validate_policy_id,
+        validate_free_form_policy_id, validate_policy_id,
     },
     events::CloudEvent,
     rpc_wire::MAX_EXT_RPC_WIRE_BYTES,
@@ -16,8 +16,8 @@ use contracts::{
         AbortTransactReq, BatchGetReq, BatchGetResp, BatchWriteReq, BatchWriteResp,
         CommitTransactReq, DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp,
         PrepareTransactReq, PrepareTransactResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema, TransactWriteReq,
-        TransactWriteResp, UpdateItemReq, UpdateItemResp,
+        TableGeneration, TableId, TableMetricsSnapshot, TableName, TablePort, TableSchema,
+        TableSpec, TransactWriteReq, TransactWriteResp, UpdateItemReq, UpdateItemResp,
     },
 };
 use model::{Error, Result};
@@ -31,22 +31,58 @@ use std::{
 use table::auto_rag::AutoRagTableTarget;
 use transport::AutoRagRpcHandler;
 
+struct PolicyKeyFilter {
+    prefix_filter: String,
+    include_prefixes: Vec<String>,
+    include_suffixes: Vec<String>,
+}
+
+impl PolicyKeyFilter {
+    #[inline]
+    fn matches(&self, object_key: &str) -> bool {
+        if !object_key.starts_with(&self.prefix_filter) {
+            return false;
+        }
+        if !self.include_prefixes.is_empty()
+            && !self
+                .include_prefixes
+                .iter()
+                .any(|p| object_key.starts_with(p))
+        {
+            return false;
+        }
+        if !self.include_suffixes.is_empty()
+            && !self
+                .include_suffixes
+                .iter()
+                .any(|s| object_key.ends_with(s))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 struct PolicyMatcherSnapshot {
     authority_ptr: usize,
     policy_epoch: u64,
-    /// Enabled policy `prefix_filter`s keyed by `source_bucket` for `O(1)` event filtering.
-    by_bucket: HashMap<String, Vec<String>>,
+    /// Enabled policy key matchers keyed by `source_bucket` for `O(1)` event filtering.
+    by_bucket: HashMap<String, Vec<PolicyKeyFilter>>,
 }
 
 impl PolicyMatcherSnapshot {
     fn from_policies(authority_ptr: usize, policy_epoch: u64, policies: &[AutoRagPolicy]) -> Self {
-        let mut by_bucket: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_bucket: HashMap<String, Vec<PolicyKeyFilter>> = HashMap::new();
         for p in policies {
             if p.enabled {
                 by_bucket
                     .entry(p.source_bucket.clone())
                     .or_default()
-                    .push(p.prefix_filter.clone());
+                    .push(PolicyKeyFilter {
+                        prefix_filter: p.prefix_filter.clone(),
+                        include_prefixes: p.include_prefixes.clone(),
+                        include_suffixes: p.include_suffixes.clone(),
+                    });
             }
         }
         Self {
@@ -60,7 +96,7 @@ impl PolicyMatcherSnapshot {
     fn matches(&self, bucket: &str, object_key: &str) -> bool {
         self.by_bucket
             .get(bucket)
-            .is_some_and(|prefixes| prefixes.iter().any(|pfx| object_key.starts_with(pfx)))
+            .is_some_and(|filters| filters.iter().any(|f| f.matches(object_key)))
     }
 }
 
@@ -110,6 +146,61 @@ impl AutoRagTableTarget for WeakRouterTableTarget {
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         self.router()?.get_table_schema_by_name(name)
     }
+
+    fn get_table_schema_by_id(&self, table_id: TableId) -> Result<TableSchema> {
+        self.router()?.get_table_schema(table_id)
+    }
+}
+
+impl AutoRagCatalogPort for WeakRouterTableTarget {
+    fn get_table_by_name(&self, name: &TableName) -> Result<TableSchema> {
+        self.router()?.get_table_schema_by_name(name)
+    }
+
+    fn get_table_by_id(&self, id: TableId) -> Result<TableSchema> {
+        self.router()?.get_table_schema(id)
+    }
+
+    fn get_table_generation(&self, id: TableId) -> Result<Option<TableGeneration>> {
+        self.router()?.get_table_generation(id)
+    }
+
+    fn create_bound_table(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema> {
+        self.router()?
+            .create_table_with_generation(spec, generation)
+    }
+
+    fn create_hidden_generation_table(
+        &self,
+        spec: &TableSpec,
+        generation: &TableGeneration,
+    ) -> Result<TableSchema> {
+        self.router()?
+            .create_hidden_generation_table(spec, generation)
+    }
+
+    fn swap_table_generation(
+        &self,
+        name: &TableName,
+        expected_old_id: TableId,
+        new_id: TableId,
+        activated_at_ms: u64,
+    ) -> Result<TableSchema> {
+        self.router()?
+            .swap_table_name_binding(name, expected_old_id, new_id, activated_at_ms)
+    }
+
+    fn delete_table(&self, table_id: TableId) -> Result<()> {
+        self.router()?.delete_table(table_id)
+    }
+
+    fn delete_hidden_generation_table(&self, table_id: TableId) -> Result<()> {
+        self.router()?.delete_hidden_generation_table(table_id)
+    }
 }
 
 #[cfg(test)]
@@ -125,6 +216,7 @@ type AfterPolicyRead = Box<dyn FnOnce(&AgentAutoRagRpc) -> Result<()> + Send>;
 pub struct AgentAutoRagRpc {
     table_router: Arc<MicroStoreTableRouter>,
     table_target: Arc<dyn AutoRagTableTarget>,
+    catalog_port: Arc<dyn AutoRagCatalogPort>,
     matcher: ArcSwapOption<PolicyMatcherSnapshot>,
     matcher_refreshes: AtomicU64,
     short_circuits: AtomicU64,
@@ -134,11 +226,13 @@ pub struct AgentAutoRagRpc {
 
 impl AgentAutoRagRpc {
     pub fn new(table_router: Arc<MicroStoreTableRouter>) -> Self {
-        let table_target: Arc<dyn AutoRagTableTarget> =
-            Arc::new(WeakRouterTableTarget(Arc::downgrade(&table_router)));
+        let weak = Arc::new(WeakRouterTableTarget(Arc::downgrade(&table_router)));
+        let table_target: Arc<dyn AutoRagTableTarget> = weak.clone();
+        let catalog_port: Arc<dyn AutoRagCatalogPort> = weak;
         Self {
             table_router,
             table_target,
+            catalog_port,
             matcher: ArcSwapOption::empty(),
             matcher_refreshes: AtomicU64::new(0),
             short_circuits: AtomicU64::new(0),
@@ -164,11 +258,15 @@ impl AgentAutoRagRpc {
 
     /// Resolves the single canonical replicated shard owning all Auto-RAG policy/stats/idx/DLQ
     /// metadata and ensures cross-shard `MicroStoreTableRouter` chunk routing is attached.
-    fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
+    pub(crate) fn authority_engine(&self) -> Result<Arc<TableRuntime>> {
         let rt = self.table_router.metadata_authority_engine()?;
         if !rt.auto_rag().has_table_target() {
             rt.auto_rag()
                 .attach_table_target(Arc::clone(&self.table_target));
+        }
+        if !rt.auto_rag().has_catalog_port() {
+            rt.auto_rag()
+                .attach_catalog_port(Arc::clone(&self.catalog_port));
         }
         Ok(rt)
     }
@@ -344,7 +442,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 }))
             }
             AutoRagRpcReq::UpsertPolicy(policy) => {
-                validate_policy_id(&policy.policy_id)?;
+                validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
                 let precondition = if self.table_router.owns_local_ddl() {
                     UpsertPrecondition::Any
@@ -378,6 +476,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                             .into(),
                     ));
                 }
+                validate_free_form_policy_id(&policy.policy_id)?;
                 let authority = self.authority_engine()?;
                 let target_rt = self.table_router.engine_for_table(table_id)?;
                 target_rt.ensure_auto_rag_table(table_id, &policy)?;
@@ -389,7 +488,7 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 Ok(AutoRagRpcResp::Unit)
             }
             AutoRagRpcReq::DeletePolicy { policy_id } => {
-                validate_policy_id(&policy_id)?;
+                validate_free_form_policy_id(&policy_id)?;
                 let authority = self.authority_engine()?;
                 if authority.auto_rag().get_policy(&policy_id)?.is_none() {
                     return Err(Error::NotFound);
@@ -436,6 +535,29 @@ impl AutoRagRpcHandler for AgentAutoRagRpc {
                 let authority = self.authority_engine()?;
                 let drained = authority.auto_rag().drain_pending()?;
                 Ok(AutoRagRpcResp::Drained(drained))
+            }
+            AutoRagRpcReq::PutBucketAutoIndex(req) => {
+                let authority = self.authority_engine()?;
+                let status = authority.auto_rag().put_bucket_auto_index(&req)?;
+                self.refresh_matcher(&authority)?;
+                self.table_router.wake_auto_rag();
+                Ok(AutoRagRpcResp::BucketAutoIndexStatus(Box::new(status)))
+            }
+            AutoRagRpcReq::GetBucketAutoIndex { bucket } => {
+                let authority = self.authority_engine()?;
+                let status = authority.auto_rag().get_bucket_auto_index(&bucket)?;
+                Ok(AutoRagRpcResp::BucketAutoIndexStatus(Box::new(status)))
+            }
+            AutoRagRpcReq::ReconcileBucketAutoIndex { bucket } => {
+                let authority = self.authority_engine()?;
+                let report = authority.auto_rag().reconcile_bucket_auto_index(&bucket)?;
+                Ok(AutoRagRpcResp::ReconcileBucketAutoIndex(report))
+            }
+            AutoRagRpcReq::DeleteBucketAutoIndex { bucket } => {
+                let authority = self.authority_engine()?;
+                authority.auto_rag().delete_bucket_auto_index(&bucket)?;
+                self.refresh_matcher(&authority)?;
+                Ok(AutoRagRpcResp::Unit)
             }
         }
     }

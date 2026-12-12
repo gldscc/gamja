@@ -38,7 +38,21 @@ pub(crate) fn extract_for_table(
     if !requires_leading_keys(op) {
         return Ok(Vec::new());
     }
-    let mut schema = executor.resolve_schema(table_name).map_err(|err| {
+    let branch_ctx = match op {
+        TargetOp::PutItem | TargetOp::UpdateItem | TargetOp::DeleteItem => {
+            crate::branch::parse_table_branch_context(body, true)
+        }
+        TargetOp::GetItem | TargetOp::Query => {
+            crate::branch::parse_table_branch_context(body, false)
+        }
+        _ => Ok(None),
+    }
+    .map_err(|err| model::Error::invalid_input("leading key branch selector", err.message))?;
+    let resolved = match &branch_ctx {
+        Some(ctx) => executor.resolve_branch_schema(table_name, ctx),
+        None => executor.resolve_schema(table_name),
+    };
+    let mut schema = resolved.map_err(|err| {
         model::Error::invalid_input(
             "leading key schema resolution",
             format!("table '{table_name}': {}", err.message),
@@ -53,6 +67,17 @@ pub(crate) fn extract_for_table(
     };
     let spec = TableOpSpec::for_op(op);
     let mut keys = BTreeSet::new();
+    if branch_ctx.is_some() {
+        if spec.extract_leading_keys(obj, table_name, &schema, &mut keys)? {
+            return Err(model::Error::invalid_input(
+                "leading key extraction",
+                format!(
+                    "table '{table_name}': partition key missing or mismatched for LeadingKeys authorization"
+                ),
+            ));
+        }
+        return Ok(keys.into_iter().collect());
+    }
     match spec.extract_leading_keys(obj, table_name, &schema, &mut keys) {
         Ok(false) => {
             executor.lock_authz_schema(table_name, schema);

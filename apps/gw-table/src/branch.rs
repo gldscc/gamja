@@ -1,20 +1,23 @@
 //! `BranchName`/`AsOfMs` request parsing and typed `:7000` RPC adapter for `gamja-gw-table`.
 
 use crate::{
-    error::{DynamoError, DynamoErrorMapper},
+    error::{DynamoError, DynamoErrorCode, DynamoErrorMapper},
     gateway::gateway_backend::LiveTableBackend,
 };
 pub use contracts::table::{BranchTableRpcReqRef, BranchTableRpcResp};
 use contracts::{
-    branch::BranchId,
+    branch::{BranchId, BranchStatus},
+    branch_rpc::{BranchRpcReq, BranchRpcResp},
     table::{
         DeleteItemReq, DeleteItemResp, GetItemReq, GetItemResp, HybridQueryReq, HybridQueryResp,
         MultiVectorQueryReq, MultiVectorQueryResp, PutItemReq, PutItemResp, QueryReq, QueryResp,
-        ScanReq, ScanResp, TableBranchContext, UpdateItemReq, UpdateItemResp, VectorQueryReq,
-        VectorQueryResp,
+        ScanReq, ScanResp, TableBranchContext, TableName, TableSchema, UpdateItemReq,
+        UpdateItemResp, VectorQueryReq, VectorQueryResp,
     },
 };
+use model::cache::ShardedCache;
 use serde_json::Value;
+use std::sync::Arc;
 use transport::AgentPool;
 
 /// Parse optional canonical DynamoDB PascalCase `BranchName` and `AsOfMs` fields from JSON body.
@@ -102,6 +105,12 @@ pub fn parse_table_branch_context(
 
 /// Extension port for executing branch-qualified table & vector operations.
 pub trait TableBranchPort: Send + Sync {
+    fn describe_table_branch(
+        &self,
+        table_name: &str,
+        ctx: &TableBranchContext,
+    ) -> Result<Arc<TableSchema>, DynamoError>;
+
     fn put_item_branch(
         &self,
         req: &PutItemReq,
@@ -182,13 +191,154 @@ pub(crate) fn ensure_branch_port(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BranchFork {
+    base_generation: u64,
+    created_at_ms: u64,
+}
+
+#[derive(Clone)]
+struct CachedBranchSchema {
+    fork: BranchFork,
+    schema: Arc<TableSchema>,
+}
+
+pub(crate) struct BranchSchemaCache(ShardedCache<(BranchId, TableName), CachedBranchSchema>);
+
+impl BranchSchemaCache {
+    pub(crate) fn new(capacity: usize) -> Self {
+        Self(ShardedCache::new(capacity))
+    }
+
+    fn invalidate_branch(&self, branch_id: &BranchId) {
+        self.0
+            .retain(|(cached_branch, _), _| cached_branch != branch_id);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+}
+
+impl LiveTableBackend {
+    fn read_branch_fork(&self, branch_id: &BranchId) -> Result<BranchFork, DynamoError> {
+        let reply = self
+            .pool
+            .branch_client()
+            .and_then(|client| client.call(&BranchRpcReq::GetBranch(branch_id.clone())))
+            .map_err(DynamoErrorMapper::from_model_error);
+        match reply {
+            Ok(BranchRpcResp::Branch(Some(branch))) if branch.status != BranchStatus::Deleted => {
+                Ok(BranchFork {
+                    base_generation: branch.base_generation,
+                    created_at_ms: branch.created_at_ms,
+                })
+            }
+            Ok(BranchRpcResp::Branch(_)) => {
+                self.branch_schemas.invalidate_branch(branch_id);
+                Err(DynamoError::not_found(format!(
+                    "branch '{branch_id}' not found"
+                )))
+            }
+            Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException => {
+                self.branch_schemas.invalidate_branch(branch_id);
+                Err(err)
+            }
+            Err(err) => Err(err),
+            Ok(_) => Err(internal_err("unexpected GetBranch response")),
+        }
+    }
+
+    fn describe_branch_schema(
+        &self,
+        table_name: &TableName,
+        ctx: &TableBranchContext,
+    ) -> Result<Arc<TableSchema>, DynamoError> {
+        let table_name = table_name.as_str().to_owned();
+        match self.call_branch_rpc(
+            BranchTableRpcReqRef::DescribeTable {
+                ctx,
+                table_name: &table_name,
+            },
+            ctx,
+        )? {
+            BranchTableRpcResp::TableSchema(schema) if schema.is_platform_managed() => {
+                Err(DynamoError::access_denied(format!(
+                    "access to platform-managed table '{table_name}' is forbidden"
+                )))
+            }
+            BranchTableRpcResp::TableSchema(schema) => Ok(Arc::from(schema)),
+            _ => Err(internal_err("unexpected branch DescribeTable response")),
+        }
+    }
+
+    fn call_branch_rpc(
+        &self,
+        req: BranchTableRpcReqRef<'_>,
+        ctx: &TableBranchContext,
+    ) -> Result<BranchTableRpcResp, DynamoError> {
+        let reply = send_branch_rpc(&self.pool, req);
+        if matches!(&reply, Err(err) if err.code == DynamoErrorCode::ResourceNotFoundException)
+            && let Some(name) = &ctx.branch_name
+            && let Ok(branch_id) = BranchId::parse(name)
+        {
+            self.branch_schemas.invalidate_branch(&branch_id);
+        }
+        reply
+    }
+}
+
 impl TableBranchPort for LiveTableBackend {
+    fn describe_table_branch(
+        &self,
+        table_name: &str,
+        ctx: &TableBranchContext,
+    ) -> Result<Arc<TableSchema>, DynamoError> {
+        if contracts::table::is_platform_table_name(table_name) {
+            return Err(DynamoError::access_denied(format!(
+                "access to platform-managed table '{table_name}' is forbidden"
+            )));
+        }
+        let name = TableName::parse(table_name).map_err(DynamoErrorMapper::from_model_error)?;
+        let Some(branch_id) = ctx
+            .branch_name
+            .as_deref()
+            .map(BranchId::parse)
+            .transpose()
+            .map_err(DynamoErrorMapper::from_model_error)?
+            .filter(|id| !id.is_main())
+        else {
+            return self.describe_branch_schema(&name, ctx);
+        };
+
+        // Branch deletion goes through the separate lifecycle API. Check the fork identity
+        // before reusing a schema so deletion or name reuse is visible on the next request.
+        let fork = self.read_branch_fork(&branch_id)?;
+        let key = (branch_id, name);
+        if let Some(cached) = self.branch_schemas.0.get(&key) {
+            if cached.fork == fork {
+                return Ok(cached.schema);
+            }
+            self.branch_schemas.invalidate_branch(&key.0);
+        }
+        let schema = self.describe_branch_schema(&key.1, ctx)?;
+        self.branch_schemas.0.insert(
+            key,
+            CachedBranchSchema {
+                fork,
+                schema: Arc::clone(&schema),
+            },
+        );
+        Ok(schema)
+    }
+
     fn put_item_branch(
         &self,
         req: &PutItemReq,
         ctx: &TableBranchContext,
     ) -> Result<PutItemResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::PutItem { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::PutItem { req, ctx }, ctx)? {
             BranchTableRpcResp::PutItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch PutItem response")),
         }
@@ -199,7 +349,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &GetItemReq,
         ctx: &TableBranchContext,
     ) -> Result<GetItemResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::GetItem { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::GetItem { req, ctx }, ctx)? {
             BranchTableRpcResp::GetItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch GetItem response")),
         }
@@ -210,7 +360,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &UpdateItemReq,
         ctx: &TableBranchContext,
     ) -> Result<UpdateItemResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::UpdateItem { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::UpdateItem { req, ctx }, ctx)? {
             BranchTableRpcResp::UpdateItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch UpdateItem response")),
         }
@@ -221,7 +371,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &DeleteItemReq,
         ctx: &TableBranchContext,
     ) -> Result<DeleteItemResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::DeleteItem { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::DeleteItem { req, ctx }, ctx)? {
             BranchTableRpcResp::DeleteItem(r) => Ok(r),
             _ => Err(internal_err("unexpected branch DeleteItem response")),
         }
@@ -232,7 +382,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &QueryReq,
         ctx: &TableBranchContext,
     ) -> Result<QueryResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::Query { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::Query { req, ctx }, ctx)? {
             BranchTableRpcResp::Query(r) => Ok(r),
             _ => Err(internal_err("unexpected branch Query response")),
         }
@@ -243,7 +393,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &ScanReq,
         ctx: &TableBranchContext,
     ) -> Result<ScanResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::Scan { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::Scan { req, ctx }, ctx)? {
             BranchTableRpcResp::Scan(r) => Ok(r),
             _ => Err(internal_err("unexpected branch Scan response")),
         }
@@ -254,7 +404,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &VectorQueryReq,
         ctx: &TableBranchContext,
     ) -> Result<VectorQueryResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::VectorQuery { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::VectorQuery { req, ctx }, ctx)? {
             BranchTableRpcResp::VectorQuery(r) => Ok(r),
             _ => Err(internal_err("unexpected branch VectorQuery response")),
         }
@@ -265,7 +415,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &HybridQueryReq,
         ctx: &TableBranchContext,
     ) -> Result<HybridQueryResp, DynamoError> {
-        match send_branch_rpc(&self.pool, BranchTableRpcReqRef::HybridQuery { req, ctx })? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::HybridQuery { req, ctx }, ctx)? {
             BranchTableRpcResp::HybridQuery(r) => Ok(r),
             _ => Err(internal_err("unexpected branch HybridQuery response")),
         }
@@ -276,10 +426,7 @@ impl TableBranchPort for LiveTableBackend {
         req: &MultiVectorQueryReq,
         ctx: &TableBranchContext,
     ) -> Result<MultiVectorQueryResp, DynamoError> {
-        match send_branch_rpc(
-            &self.pool,
-            BranchTableRpcReqRef::MultiVectorQuery { req, ctx },
-        )? {
+        match self.call_branch_rpc(BranchTableRpcReqRef::MultiVectorQuery { req, ctx }, ctx)? {
             BranchTableRpcResp::MultiVectorQuery(r) => Ok(r),
             _ => Err(internal_err("unexpected branch MultiVectorQuery response")),
         }

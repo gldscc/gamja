@@ -15,12 +15,15 @@ use gateway_kit::{
         ClusterTlsSlot, HttpServerConfig, PeerRole, forwarded::request_edge_transport,
         serve_api_http,
     },
-    open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    open_readonly_gateway_authority, remaining_drain,
 };
 use model::{DatasetId, Error, Result};
 use std::{
     net::SocketAddr,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{net::TcpListener, sync::watch, task::JoinHandle};
@@ -84,12 +87,13 @@ impl WebdavGatewayNode {
         auth_cfg.ports.webdav = Some(Arc::clone(&dav_gateway) as _);
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
         let role_gateway = Arc::new(WebdavRoleGateway::new(
             Arc::clone(&authority),
             dav_gateway,
@@ -118,9 +122,8 @@ impl WebdavGatewayNode {
             auth::Authority::replace_quarantine_list,
         );
 
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.metrics_bind, ready.clone(), pool)?;
+        let (ready, metrics, metrics_addr) = probes.into_handles(None);
+        ready.store(true, Ordering::Release);
 
         Ok(Self {
             webdav_addr,

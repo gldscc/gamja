@@ -126,3 +126,6 @@ mod lib_runtime_tests {
         ));
     }
 }
+
+#[cfg(test)]
+mod readiness_tests;

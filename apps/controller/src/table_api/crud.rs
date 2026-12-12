@@ -72,7 +72,7 @@ pub(super) fn create_and_sync_table(
 }
 
 /// The allocated `id` was committed by a concurrent create or platform binding.
-fn is_table_id_contention(err: &Error, id: TableId) -> bool {
+pub(super) fn is_table_id_contention(err: &Error, id: TableId) -> bool {
     is_table_id_conflict(err)
         || matches!(err, Error::Conflict(msg) if msg.as_ref() == table_id_exists_message(id))
 }
@@ -417,7 +417,7 @@ pub(super) fn handle_compact_vectors(
     })
 }
 
-fn initial_partition_bounds(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
+pub(super) fn initial_partition_bounds(count: usize) -> Vec<(Vec<u8>, Option<Vec<u8>>)> {
     if count <= 1 {
         return vec![(Vec::new(), None)];
     }

@@ -20,7 +20,9 @@ use crate::{
     error::{DynamoError, DynamoErrorMapper},
     vector::VectorGatewayBackend,
 };
-use contracts::table::{ConditionExpr, TableId, TablePort, TableSchema, is_partition_moved_error};
+use contracts::table::{
+    ConditionExpr, TableBranchContext, TableId, TablePort, TableSchema, is_partition_moved_error,
+};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -379,8 +381,14 @@ pub(crate) fn map_table_error(
 pub(crate) fn resolve_schema_and_extract<T>(
     executor: &dyn PartitionExecutor,
     table_name: &str,
+    branch_ctx: Option<&TableBranchContext>,
     extract: impl Fn(&TableSchema) -> Result<T, DynamoError>,
 ) -> Result<(Arc<TableSchema>, T), DynamoError> {
+    if let Some(ctx) = branch_ctx {
+        let schema = executor.resolve_branch_schema(table_name, ctx)?;
+        let value = extract(&schema)?;
+        return Ok((schema, value));
+    }
     let schema = executor.resolve_schema(table_name)?;
     match extract(&schema) {
         Ok(val) => Ok((schema, val)),

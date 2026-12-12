@@ -23,6 +23,9 @@ const BucketsView = lazyView(() =>
 const UserTablesView = lazyView(() =>
   import('@/views/user/UserTablesView').then((m) => ({ default: m.UserTablesView })),
 );
+const UserRdbView = lazyView(() =>
+  import('@/views/user/UserRdbView').then((m) => ({ default: m.UserRdbView })),
+);
 const FilesView = lazyView(() =>
   import('@/views/user/FilesView').then((m) => ({ default: m.FilesView })),
 );
@@ -154,6 +157,9 @@ function UserConsoleApp() {
                 onSelectTableName={(tableName) => updateSelection({ tableName })}
                 onTablesLoaded={inventorySetters.onTablesLoaded}
               />
+            )}
+            {activePage === 'rdb' && (
+              <UserRdbView csrfToken={session.csrf_token} locale={sessionState.locale} />
             )}
             {activePage === 'files' && (
               <FilesView

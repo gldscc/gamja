@@ -8,7 +8,10 @@ use crate::{
 };
 use contracts::{
     authz::{Arn, PolicyKind, compile_policy, validate_sts_session_name},
-    iam_actions::{dynamodb as ddb_actions, gamjavector as vec_actions, s3 as s3_actions},
+    iam_actions::{
+        dynamodb as ddb_actions, gamjavector as vec_actions, rds_data, s3 as s3_actions,
+        secretsmanager,
+    },
 };
 use model::{Error, Result};
 use std::sync::LazyLock;
@@ -37,6 +40,11 @@ static POLICY_DYNAMODB_JSON: LazyLock<String> = LazyLock::new(|| {
         vec_actions::ALL
     )
 });
+static POLICY_RDS_DATA_JSON: LazyLock<String> = LazyLock::new(|| {
+    serde_json::json!({"Version":"2012-10-17","Statement":[{
+        "Effect":"Allow","Action":[rds_data::ALL,secretsmanager::GET_SECRET_VALUE,secretsmanager::LIST_SECRETS],"Resource":"*"
+    }]}).to_string()
+});
 const POLICY_DENY_ALL_JSON: &str =
     r#"{"Version":"2012-10-17","Statement":[{"Effect":"Deny","Action":"*","Resource":"*"}]}"#;
 
@@ -46,6 +54,8 @@ pub enum UserStsScope {
     All,
     S3,
     DynamoDb,
+    /// Internal Console RDB requests only. Never accepted by the public parser.
+    RdsData,
 }
 
 impl UserStsScope {
@@ -66,6 +76,7 @@ impl UserStsScope {
             Self::All => "all",
             Self::S3 => "s3",
             Self::DynamoDb => "dynamodb",
+            Self::RdsData => "rds-data",
         }
     }
 
@@ -78,6 +89,7 @@ impl UserStsScope {
         match self {
             Self::All => POLICY_ALL_JSON.as_str(),
             Self::S3 => POLICY_S3_JSON.as_str(),
+            Self::RdsData => POLICY_RDS_DATA_JSON.as_str(),
             Self::DynamoDb => POLICY_DYNAMODB_JSON.as_str(),
         }
     }
@@ -104,7 +116,7 @@ impl Authority {
     /// Issue AWS-standard `ASIA...` temporary STS credentials for an authenticated Console user.
     ///
     /// Persists a standard `Issued` record (`auth/v1/credential/<access_key>`) with a
-    /// `PolicyScope::MultiService` scoped policy (`all` / `s3` / `dynamodb`) and canonical
+    /// `PolicyScope::MultiService` scoped policy (public scopes or internal RDB) and canonical
     /// `sts-secret` / `sts-token` derivation so credentials validate in `signing_session()`,
     /// respect `revoke()` and live `QuarantineSet`, and enforce RBAC/mapping intersection.
     pub async fn issue_user_sts(&self, req: IssueUserStsRequest<'_>) -> Result<UserStsCredentials> {
@@ -156,6 +168,8 @@ impl Authority {
                 let canonical_role_arn = access.role.clone().ok_or(Error::Unauthorized)?;
                 (canonical_role_arn, None, Some(scope_policy_json.to_owned()))
             }
+            // RDB can only narrow an existing role. Never mint an inline grant.
+            _ if req.scope == UserStsScope::RdsData => return Err(Error::Unauthorized),
             Principal::External { role_arn, .. } if role_arn == "oidc:registry" => (
                 req.scope.role_arn(),
                 Some(POLICY_DENY_ALL_JSON.to_owned()),
@@ -258,7 +272,16 @@ mod tests {
                 boundary_policy_json: None,
             },
         )?;
-        let role_pol = r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Action":"s3:*","Resource":"arn:aws:s3:::team-a/*"},{"Effect":"Allow","Action":"dynamodb:*","Resource":"arn:aws:dynamodb:*:*:table/team_a_*"}]}"#;
+        let secret = "arn:aws:secretsmanager:us-east-1:0:secret:test";
+        let role_pol = serde_json::json!({
+            "Version":"2012-10-17",
+            "Statement":[
+                {"Effect":"Allow","Action":[vec_actions::ALL,secretsmanager::DELETE_SECRET,secretsmanager::LIST_SECRETS],"Resource":"*"},
+                {"Effect":"Allow","Action":secretsmanager::GET_SECRET_VALUE,"Resource":secret},
+                {"Effect":"Allow","Action":s3_actions::ALL,"Resource":"arn:aws:s3:::team-a/*"},
+                {"Effect":"Allow","Action":ddb_actions::ALL,"Resource":"arn:aws:dynamodb:*:*:table/team_a_*"}
+            ]
+        });
         auth.authz_store().upsert_role(
             &actor,
             UpsertRoleInput {
@@ -267,7 +290,7 @@ mod tests {
                 description: None,
                 trust_policy_json: r#"{"Version":"2012-10-17","Statement":[{"Effect":"Allow","Principal":"*","Action":"sts:AssumeRoleWithWebIdentity"}]}"#.into(),
                 attached_policies: vec![],
-                inline_policy_json: Some(role_pol.into()),
+                inline_policy_json: Some(role_pol.to_string()),
                 permission_boundary: None,
                 max_session_secs: 3600,
                 allow_console_admin: false,
@@ -289,6 +312,74 @@ mod tests {
                 role_arn: "arn:gamja:iam::root:role/dev".into(),
             })
             .await?;
+
+        assert!(UserStsScope::parse(UserStsScope::RdsData.as_str()).is_err());
+        let registry = auth
+            .create_session(Principal::External {
+                identity: Box::new(Identity {
+                    provider: IdentityProvider::Oidc,
+                    issuer: idp.issuer.clone(),
+                    subject: "registry".into(),
+                    ..Identity::default()
+                }),
+                role_arn: "oidc:registry".into(),
+            })
+            .await;
+        assert!(registry.is_err());
+        assert!(matches!(
+            auth.issue_user_sts(IssueUserStsRequest {
+                cookie: &admin.cookie,
+                csrf: &admin.csrf_token,
+                duration_seconds: 900,
+                scope: UserStsScope::RdsData,
+                role_session_name: None
+            })
+            .await,
+            Err(Error::Unauthorized)
+        ));
+        assert!(
+            auth.records
+                .list(super::super::CREDENTIAL_PREFIX, None, 1)?
+                .keys
+                .is_empty()
+        );
+        let rds = auth
+            .issue_user_sts(IssueUserStsRequest {
+                cookie: &user_sess.cookie,
+                csrf: &user_sess.csrf_token,
+                duration_seconds: 900,
+                scope: UserStsScope::RdsData,
+                role_session_name: None,
+            })
+            .await?;
+        let signing = auth
+            .signing_session(&rds.credentials.access_key_id)
+            .await?
+            .expect("role session");
+        assert!(signing.allows(secretsmanager::GET_SECRET_VALUE, secret)?);
+        assert!(signing.allows(secretsmanager::LIST_SECRETS, secret)?);
+        for (action, resource) in [
+            (s3_actions::GET_OBJECT, "arn:aws:s3:::team-a/data.txt"),
+            (
+                ddb_actions::GET_ITEM,
+                "arn:aws:dynamodb:us-east-1:0:table/team_a_orders",
+            ),
+            (
+                vec_actions::QUERY,
+                "arn:aws:gamjavector:us-east-1:0:index/test",
+            ),
+            (secretsmanager::DELETE_SECRET, secret),
+            (
+                secretsmanager::GET_SECRET_VALUE,
+                "arn:aws:secretsmanager:us-east-1:0:secret:other",
+            ),
+            (
+                rds_data::EXECUTE_STATEMENT,
+                "arn:aws:rds:us-east-1:0:cluster:default",
+            ),
+        ] {
+            assert!(!signing.allows(action, resource)?, "{action}");
+        }
 
         // S3-scoped user STS validates in signing_session(), authorizes S3 in team-a,
         // rejects other buckets and rejects DynamoDB.

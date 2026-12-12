@@ -30,5 +30,8 @@ pub use platform::{
     TableOwnership, is_platform_table_name, platform_table_arn, validate_platform_table_name,
 };
 pub use stream::{StreamSpecification, StreamViewType, TableSchemaUpdate};
-pub use table_def::{ProvisionedThroughput, TableSchema, TtlSpec, allocate_table_incarnation};
+pub use table_def::{
+    MAX_GENERATION_FINGERPRINT_BYTES, ProvisionedThroughput, TABLE_GENERATION_MAGIC,
+    TableGeneration, TableSchema, TtlSpec, allocate_table_incarnation,
+};
 pub use table_spec::TableSpec;

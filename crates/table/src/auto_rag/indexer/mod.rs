@@ -7,11 +7,13 @@ mod pipeline;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use batch::apply_batch_ops;
+
 use super::object_digest_hex;
 use crate::engine::TableEngine;
 use contracts::{
     auto_rag::{AutoRagPolicy, DocChunkIndexRecord},
-    table::{MAX_PARTITION_KEY_BYTES, TableName, TablePort, TableSchema},
+    table::{MAX_PARTITION_KEY_BYTES, TableId, TableName, TablePort, TableSchema},
 };
 use model::{Error, Result, cdc::FastCdcParams};
 use std::rc::Rc;
@@ -26,11 +28,17 @@ pub use crate::auto_rag::schema::{default_rag_table_schema, ensure_rag_table};
 /// to `policy.target_table`'s owning shard regardless of which shard stores the policy metadata.
 pub trait AutoRagTableTarget: TablePort + Send + Sync {
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema>;
+
+    fn get_table_schema_by_id(&self, table_id: TableId) -> Result<TableSchema>;
 }
 
 impl AutoRagTableTarget for TableEngine {
     fn get_table_schema_by_name(&self, name: &TableName) -> Result<TableSchema> {
         TableEngine::get_table_schema_by_name(self, name).map(|s| (*s).clone())
+    }
+
+    fn get_table_schema_by_id(&self, table_id: TableId) -> Result<TableSchema> {
+        TableEngine::get_table_schema(self, table_id).map(|s| (*s).clone())
     }
 }
 

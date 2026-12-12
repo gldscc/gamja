@@ -8,13 +8,16 @@ use crate::{
 };
 use contracts::{
     auto_rag::{
-        AUTO_RAG_DLQ_PREFIX, AUTO_RAG_IDX_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX,
-        AutoRagDlqEntry, AutoRagDlqPage, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats,
-        DLQ_PAGE_SIZE, DocChunkIndexRecord,
+        AUTO_RAG_CREATION_PREFIX, AUTO_RAG_DLQ_PREFIX, AUTO_RAG_DOC_PREFIX, AUTO_RAG_IDX_PREFIX,
+        AUTO_RAG_JOB_PREFIX, AUTO_RAG_POLICY_PREFIX, AUTO_RAG_STATS_PREFIX, AutoRagDlqEntry,
+        AutoRagDlqPage, AutoRagDocMeta, AutoRagPolicy, AutoRagPolicyDlqPage, AutoRagStats,
+        BucketAutoIndexJobRecord, DLQ_PAGE_SIZE, DocChunkIndexRecord,
+        bucket::AUTO_RAG_DISABLED_RESERVATION_PREFIX,
         codec::{
-            AutoRagDlqRecord, decode_chunk_index, decode_dlq_record, decode_policy, decode_stats,
-            encode_chunk_index_with_prefix, encode_dlq_record_with_prefix, encode_policy,
-            encode_stats, project_dlq_record_entry,
+            AutoRagDlqRecord, decode_bucket_job, decode_chunk_index, decode_dlq_record,
+            decode_doc_meta, decode_policy, decode_stats, encode_bucket_job,
+            encode_chunk_index_with_prefix, encode_dlq_record_with_prefix, encode_doc_meta,
+            encode_policy, encode_stats, project_dlq_record_entry,
         },
         validate_policy_id,
     },
@@ -51,8 +54,96 @@ pub(crate) fn idx_policy_prefix(policy_id: &str) -> Vec<u8> {
 }
 
 pub(crate) fn idx_key(policy_id: &str, bucket: &str, object_key: &str) -> Vec<u8> {
+    idx_key_for_generation(policy_id, 0, bucket, object_key)
+}
+
+/// Generation-aware chunk manifest key.
+///
+/// Generation 0 preserves the legacy `\x82rag_idx/<policy_id>/<digest>` key format;
+/// generations `>= 1` key manifests under `\x82rag_idx/<policy_id>/g<gen>/<digest>`.
+pub(crate) fn idx_key_for_generation(
+    policy_id: &str,
+    generation: u64,
+    bucket: &str,
+    object_key: &str,
+) -> Vec<u8> {
     let digest = object_digest_hex(bucket, object_key);
-    build_prefixed_key(AUTO_RAG_IDX_PREFIX, policy_id.as_bytes(), digest.as_bytes())
+    if generation == 0 {
+        build_prefixed_key(AUTO_RAG_IDX_PREFIX, policy_id.as_bytes(), digest.as_bytes())
+    } else {
+        let mut out =
+            Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 24 + digest.len());
+        out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
+        out.extend_from_slice(policy_id.as_bytes());
+        out.extend_from_slice(format!("/g{generation}/").as_bytes());
+        out.extend_from_slice(digest.as_bytes());
+        out
+    }
+}
+
+pub(crate) fn idx_generation_prefix(policy_id: &str, generation: u64) -> Vec<u8> {
+    if generation == 0 {
+        idx_policy_prefix(policy_id)
+    } else {
+        let mut out = Vec::with_capacity(AUTO_RAG_IDX_PREFIX.len() + policy_id.len() + 24);
+        out.extend_from_slice(AUTO_RAG_IDX_PREFIX);
+        out.extend_from_slice(policy_id.as_bytes());
+        out.extend_from_slice(format!("/g{generation}/").as_bytes());
+        out
+    }
+}
+
+/// Returns `true` when `key` belongs specifically to `(policy_id, generation)`.
+///
+/// Generation 0 excludes any nested `/g<n>/` generation keys (since hex digests never contain `/`).
+pub(crate) fn is_idx_key_for_generation(policy_id: &str, generation: u64, key: &[u8]) -> bool {
+    let pfx = idx_generation_prefix(policy_id, generation);
+    let Some(rest) = key.strip_prefix(pfx.as_slice()) else {
+        return false;
+    };
+    if generation == 0 {
+        !rest.contains(&b'/')
+    } else {
+        !rest.is_empty()
+    }
+}
+
+pub(crate) fn doc_policy_prefix(policy_id: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(AUTO_RAG_DOC_PREFIX.len() + policy_id.len() + 1);
+    out.extend_from_slice(AUTO_RAG_DOC_PREFIX);
+    out.extend_from_slice(policy_id.as_bytes());
+    out.push(b'/');
+    out
+}
+
+pub(crate) fn doc_generation_prefix(policy_id: &str, generation: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(AUTO_RAG_DOC_PREFIX.len() + policy_id.len() + 24);
+    out.extend_from_slice(AUTO_RAG_DOC_PREFIX);
+    out.extend_from_slice(policy_id.as_bytes());
+    out.extend_from_slice(format!("/g{generation}/").as_bytes());
+    out
+}
+
+pub(crate) fn doc_key(policy_id: &str, generation: u64, object_key: &str) -> Vec<u8> {
+    let mut out = doc_generation_prefix(policy_id, generation);
+    out.extend_from_slice(object_key.as_bytes());
+    out
+}
+
+pub(crate) fn disabled_reservation_key(policy_id: &str) -> Vec<u8> {
+    build_prefixed_key(
+        AUTO_RAG_DISABLED_RESERVATION_PREFIX,
+        policy_id.as_bytes(),
+        b"",
+    )
+}
+
+pub(crate) fn bucket_creation_key(bucket: &str) -> Vec<u8> {
+    build_prefixed_key(AUTO_RAG_CREATION_PREFIX, bucket.as_bytes(), b"")
+}
+
+pub(crate) fn job_key(bucket: &str) -> Vec<u8> {
+    build_prefixed_key(AUTO_RAG_JOB_PREFIX, bucket.as_bytes(), b"")
 }
 
 pub(crate) fn dlq_policy_prefix(policy_id: &str) -> Vec<u8> {
@@ -181,12 +272,50 @@ pub(crate) fn encode_stats_inline(stats: &AutoRagStats) -> Result<Vec<u8>> {
     check_inline_bound(encode_stats(stats)?)
 }
 
+pub(crate) fn encode_job_inline(job: &BucketAutoIndexJobRecord) -> Result<Vec<u8>> {
+    check_inline_bound(encode_bucket_job(job)?)
+}
+
+pub(crate) fn encode_doc_meta_inline(meta: &AutoRagDocMeta) -> Result<Vec<u8>> {
+    check_inline_bound(encode_doc_meta(meta)?)
+}
+
+pub(crate) fn load_idx_snap_for_generation(
+    snap: &Snapshot,
+    slab: &dyn SlabPort,
+    policy_id: &str,
+    generation: u64,
+    bucket: &str,
+    object_key: &str,
+) -> Result<Option<DocChunkIndexRecord>> {
+    let key = idx_key_for_generation(policy_id, generation, bucket, object_key);
+    snap.get_with(&key, |raw| read_tagged_index_snap(slab, raw))
+}
+
+pub(crate) fn load_job_snap(
+    snap: &Snapshot,
+    bucket: &str,
+) -> Result<Option<BucketAutoIndexJobRecord>> {
+    snap.get_with(&job_key(bucket), decode_bucket_job)
+}
+
+pub(crate) fn decode_doc_meta_inline(raw: &[u8]) -> Result<AutoRagDocMeta> {
+    decode_doc_meta(raw)
+}
+
 pub(crate) fn encode_tagged_dlq(record: &AutoRagDlqRecord) -> Result<TaggedPayload> {
     TaggedPayload::encode(|prefix| encode_dlq_record_with_prefix(record, prefix))
 }
 
 pub(crate) fn encode_tagged_index(record: &DocChunkIndexRecord) -> Result<TaggedPayload> {
     TaggedPayload::encode(|prefix| encode_chunk_index_with_prefix(record, prefix))
+}
+
+pub(crate) fn read_tagged_index_snap(
+    slab: &dyn SlabPort,
+    raw: &[u8],
+) -> Result<DocChunkIndexRecord> {
+    decode_chunk_index(&decode_tagged_or_slab(slab, raw)?)
 }
 
 pub(crate) fn read_tagged_dlq_snap(slab: &dyn SlabPort, raw: &[u8]) -> Result<AutoRagDlqRecord> {
@@ -201,9 +330,7 @@ pub(crate) fn load_idx_snap(
     object_key: &str,
 ) -> Result<Option<DocChunkIndexRecord>> {
     let key = idx_key(policy_id, bucket, object_key);
-    snap.get_with(&key, |raw| {
-        decode_chunk_index(&decode_tagged_or_slab(slab, raw)?)
-    })
+    snap.get_with(&key, |raw| read_tagged_index_snap(slab, raw))
 }
 
 pub(crate) fn load_stats_snap(snap: &Snapshot, policy_id: &str) -> Result<AutoRagStats> {

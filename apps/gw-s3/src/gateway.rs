@@ -13,12 +13,15 @@ use crate::{
 use contracts::{ObjectService, security_shield::QuarantinedPrincipal, table::PlatformTableClient};
 use gateway_kit::{
     GatewayDrainSpec, bootstrap_gateway_mtls_async, bounded_memory_reserve, capture_error,
-    drain_async_gateway, open_readonly_gateway_authority, remaining_drain, start_gateway_metrics,
+    drain_async_gateway, open_readonly_gateway_authority, remaining_drain,
 };
 use model::Result;
 use std::{
     net::SocketAddr,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tokio::{
@@ -46,6 +49,72 @@ pub struct S3GatewayNode {
     live_events_publisher: Option<Arc<AsyncLiveEventPublisher>>,
     metrics: Option<MetricsServerHandle>,
     bootstrap: Option<BootstrapHandle>,
+}
+
+struct AutoRagBucketAutoIndexAdapter {
+    client: transport::AutoRagClient,
+}
+
+impl s3::BucketAutoIndexPort for AutoRagBucketAutoIndexAdapter {
+    fn put_bucket_auto_index(
+        &self,
+        req: &contracts::auto_rag::PutBucketAutoIndexReq,
+    ) -> Result<contracts::auto_rag::BucketAutoIndexStatus> {
+        match self
+            .client
+            .call(&contracts::auto_rag::rpc::AutoRagRpcReq::PutBucketAutoIndex(req.clone()))?
+        {
+            contracts::auto_rag::rpc::AutoRagRpcResp::BucketAutoIndexStatus(status) => Ok(*status),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for PutBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn get_bucket_auto_index(
+        &self,
+        bucket: &str,
+    ) -> Result<contracts::auto_rag::BucketAutoIndexStatus> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::GetBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::BucketAutoIndexStatus(status) => Ok(*status),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for GetBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn reconcile_bucket_auto_index(
+        &self,
+        bucket: &str,
+    ) -> Result<contracts::auto_rag::ReconcileBucketAutoIndexResp> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::ReconcileBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::ReconcileBucketAutoIndex(resp) => Ok(resp),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for ReconcileBucketAutoIndex".into(),
+            )),
+        }
+    }
+
+    fn delete_bucket_auto_index(&self, bucket: &str) -> Result<()> {
+        match self.client.call(
+            &contracts::auto_rag::rpc::AutoRagRpcReq::DeleteBucketAutoIndex {
+                bucket: bucket.to_owned(),
+            },
+        )? {
+            contracts::auto_rag::rpc::AutoRagRpcResp::Unit => Ok(()),
+            _ => Err(model::Error::Corruption(
+                "unexpected Auto-RAG RPC reply for DeleteBucketAutoIndex".into(),
+            )),
+        }
+    }
 }
 
 struct S3ObjectPipeline {
@@ -190,12 +259,13 @@ impl S3GatewayNode {
         let mut auth_cfg = config.access.auth.to_auth_config()?;
         auth_cfg.authz.bootstrap_file = config.authz.bootstrap_file.clone();
         auth_cfg.authz.security_max_staleness_secs = config.authz.security_max_staleness_secs;
-        let (authority, sync_tracker) = open_readonly_gateway_authority(
+        let (probes, start_authority) = open_readonly_gateway_authority(
             &pool,
+            config.base.metrics_bind,
             config.authz.security_max_staleness_secs,
             auth_cfg,
-        )
-        .await?;
+        )?;
+        let (authority, sync_tracker) = start_authority.await?;
         let mut s3_cfg = build_s3_config(
             &config,
             &pipeline,
@@ -207,6 +277,9 @@ impl S3GatewayNode {
         let (notif_store, notif_sink) = crate::notification::build_notification_adapters(&pool)?;
         s3_cfg.security.notification_store = Some(notif_store);
         s3_cfg.security.notification_sink = Some(notif_sink);
+        s3_cfg.security.auto_index = Some(Arc::new(AutoRagBucketAutoIndexAdapter {
+            client: pool.autorag_client()?,
+        }));
         let live_events_publisher = if let Some(ref endpoint) = config.function_endpoint {
             let live_events_publisher = pool
                 .live_events_client()?
@@ -243,9 +316,8 @@ impl S3GatewayNode {
         let task =
             spawn_s3_listener_task(gateway.clone(), listener, cluster_tls, stopping, exited_tx);
 
-        let ready = Arc::new(AtomicBool::new(true));
-        let (metrics, metrics_addr) =
-            start_gateway_metrics(config.base.metrics_bind, ready.clone(), pool)?;
+        let (ready, metrics, metrics_addr) = probes.into_handles(None);
+        ready.store(true, Ordering::Release);
 
         Ok(Self {
             s3_addr,

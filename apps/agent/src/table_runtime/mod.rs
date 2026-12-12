@@ -11,10 +11,13 @@ mod platform;
 mod split_ops;
 mod workers;
 
+pub(crate) use auto_rag::BranchGeneration;
 use auto_rag::UpsertPrecondition;
 pub use auto_rag::{
-    AgentAutoRagRpc, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
+    AgentAutoRagRpc, AutoRagBranchReader, AutoRagCatalogPort, AutoRagEmbedderFactory,
+    AutoRagListedObject, AutoRagObjectReader, AutoRagQueueStats, AutoRagRuntime,
     CatalogAutoRagObjectReader, DEFAULT_AUTO_RAG_BATCH_LIMIT, DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
+    DEFAULT_BACKFILL_PAGE_LIMIT,
 };
 pub use bridge::PoolDurabilityBridge;
 pub use embedder::HttpChunkEmbedder;
@@ -69,6 +72,9 @@ pub struct TableRuntimeConfig {
     pub auto_rag_poll_interval: Duration,
     pub auto_rag_queue_capacity: usize,
     pub auto_rag_batch_limit: usize,
+    pub enrolled: bool,
+    pub auto_rag_providers:
+        Arc<std::collections::BTreeMap<String, contracts::auto_rag::EmbedEndpointConfig>>,
 }
 
 impl Default for TableRuntimeConfig {
@@ -85,6 +91,8 @@ impl Default for TableRuntimeConfig {
             auto_rag_poll_interval: Duration::from_millis(50),
             auto_rag_queue_capacity: DEFAULT_AUTO_RAG_QUEUE_CAPACITY,
             auto_rag_batch_limit: DEFAULT_AUTO_RAG_BATCH_LIMIT,
+            enrolled: false,
+            auto_rag_providers: Arc::default(),
         }
     }
 }
@@ -197,10 +205,11 @@ impl TableRuntime {
             .with_partition_id(config.partition_id)?
             .with_cdc_retention_ms(config.cdc_retention_ms);
         let gsi_sink = make_gsi_sink(engine.clone());
-        let auto_rag = Arc::new(AutoRagRuntime::new(
-            engine.clone(),
-            config.auto_rag_queue_capacity,
-        ));
+        let auto_rag = Arc::new(
+            AutoRagRuntime::new(engine.clone(), config.auto_rag_queue_capacity)
+                .with_bucket_providers(Arc::clone(&config.auto_rag_providers))
+                .with_enrollment(config.enrolled),
+        );
         let view = Arc::new(Self {
             store,
             engine,

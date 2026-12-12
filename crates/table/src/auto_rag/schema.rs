@@ -133,6 +133,11 @@ pub(crate) struct ResolvedRagTableAttrs {
     pub(crate) chunk_hash_proof: ChunkHashProof,
 }
 
+/// Verify that the Auto-RAG indexer can address the target's keys and indexes.
+pub fn validate_rag_target(schema: &TableSchema, policy: &AutoRagPolicy) -> Result<()> {
+    resolve_table_attrs(schema, policy).map(drop)
+}
+
 pub(crate) fn resolve_table_attrs(
     schema: &TableSchema,
     policy: &AutoRagPolicy,

@@ -123,6 +123,16 @@ impl LiveRdbStack {
         let gw_tls_dir = dir.path().join("gw-rdb-pki");
         write_pki_files_atomic(&gw_tls_dir, &ca_pem, &gc, &gk).unwrap();
 
+        let (cc, ck) = sign_leaf(
+            &ca,
+            now,
+            21,
+            PeerRole::Console,
+            "console-rdb-e2e",
+            "127.0.0.1",
+        );
+        write_pki_files_atomic(&dir.path().join("console-pki"), &ca_pem, &cc, &ck).unwrap();
+
         let (edge_cert_pem, edge_key_pem) =
             sign_leaf(&ca, now, 22, PeerRole::Edge, "gamja-edge-e2e", "127.0.0.1");
         let mut gw_cfg = RdbGatewayConfig {
@@ -214,6 +224,33 @@ impl LiveRdbStack {
     }
 
     /// Connect to `:5432` as `postgres` using a real AWS `rds-db:connect` IAM SigV4 token over TLS.
+    pub async fn start_console(
+        &self,
+        issuer: &str,
+        endpoint: String,
+    ) -> gamja_console::ConsoleUserNode {
+        let mut cfg = gamja_console::ConsoleConfig {
+            bind: "127.0.0.1:0".parse().unwrap(),
+            metrics_bind: None,
+            public_origin: "http://localhost:8080".into(),
+            allow_insecure_loopback: true,
+            rdb_endpoint: Some(endpoint),
+            bootstrap: Some(BootstrapSettings {
+                agent_addr: Some(self.agent.rpc_addr().to_string()),
+                tls_dir: Some(self._dir.path().join("console-pki")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        cfg.auth.oidc = Some(
+            serde_json::from_value(serde_json::json!({
+                "issuer":issuer,"client_id":"console","allowed_algorithms":["EdDSA"]
+            }))
+            .unwrap(),
+        );
+        gamja_console::ConsoleUserNode::start(cfg).await.unwrap()
+    }
+
     pub async fn connect_postgres_iam(
         &self,
         database: &str,

@@ -45,15 +45,15 @@ impl AutoRagObjectReader for InMemoryObjectReader {
         key: &str,
         _dataset_hint: Option<DatasetId>,
         max_bytes: u64,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<Option<Vec<u8>>> {
         let guard = self.objects.read();
         let data = guard
             .get(&(bucket.to_owned(), key.to_owned()))
             .ok_or(Error::NotFound)?;
         if data.len() as u64 > max_bytes {
-            return Err(Error::InvalidArgument("object exceeds max_bytes".into()));
+            return Ok(None);
         }
-        Ok(data.clone())
+        Ok(Some(data.clone()))
     }
 }
 

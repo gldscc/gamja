@@ -80,6 +80,8 @@ pub const ACTION_CATALOG: &[ActionSpec] = &[
     spec(s3::DELETE_BUCKET_POLICY, "bucket", false, &[]),
     spec(s3::GET_BUCKET_NOTIFICATION, "bucket", true, &[]),
     spec(s3::PUT_BUCKET_NOTIFICATION, "bucket", false, &[]),
+    spec(s3::GET_BUCKET_AUTO_INDEX, "bucket", true, &[]),
+    spec(s3::PUT_BUCKET_AUTO_INDEX, "bucket", false, &[]),
     // sqs
     spec(sqs::CREATE_QUEUE, "queue", false, TAG_REQ_KEYS),
     spec(sqs::DELETE_QUEUE, "queue", false, &[]),

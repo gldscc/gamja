@@ -27,6 +27,19 @@ pub struct RdsDataIdentity {
     pub secret_creds: SecretLookupCreds,
 }
 
+/// Outcome of authenticating and authorizing an RDS Data API request when a caller needs the
+/// SigV4-verified `(principal, namespace)` on an IAM policy denial.
+pub enum RdsDataAuthzOutcome {
+    Allowed(RdsDataIdentity),
+    /// SigV4 signature verification succeeded, then IAM evaluation denied the operation and
+    /// recorded the denial.
+    Denied {
+        principal: String,
+        namespace: String,
+        error: DataApiError,
+    },
+}
+
 /// Thin RDS Data API SigV4 verifier & IAM Authorizer wrapper over [`GatewaySigV4Authorizer`].
 pub struct RdsDataVerifier {
     inner: GatewaySigV4Authorizer,
@@ -96,6 +109,33 @@ impl RdsDataVerifier {
         transport: FrontDoorTransport,
         freshness: VerificationFreshness,
     ) -> Result<RdsDataIdentity, DataApiError> {
+        match self
+            .verify_and_authorize_outcome(
+                request,
+                action,
+                resource_arn,
+                secret_arn,
+                transport,
+                freshness,
+            )
+            .await?
+        {
+            RdsDataAuthzOutcome::Allowed(id) => Ok(id),
+            RdsDataAuthzOutcome::Denied { error, .. } => Err(error),
+        }
+    }
+
+    /// Authenticate SigV4 credentials first, then use the same freshness for IAM evaluation.
+    /// The caller identity is available on authorization denial after successful authentication.
+    pub async fn verify_and_authorize_outcome(
+        &self,
+        request: SigV4Request<'_>,
+        action: &str,
+        resource_arn: &str,
+        secret_arn: Option<&str>,
+        transport: FrontDoorTransport,
+        freshness: VerificationFreshness,
+    ) -> Result<RdsDataAuthzOutcome, DataApiError> {
         let now_secs = model::time::now_secs();
         let verified = self
             .inner
@@ -108,9 +148,23 @@ impl RdsDataVerifier {
             .await
             .map_err(map_gateway_error)?;
 
+        let namespace = verified.namespace().to_owned();
+        let principal = verified
+            .session
+            .authz_principal()
+            .map(contracts::authz::Principal::userid)
+            .filter(|uid| !uid.is_empty())
+            .or_else(|| {
+                let uid = verified.session.user_id();
+                (!uid.is_empty()).then_some(uid)
+            })
+            .unwrap_or(verified.access_key.as_str())
+            .to_owned();
+
         let request_id = model::log::current_request_id()
             .and_then(|raw| contracts::RequestId::parse_strict(&raw).ok());
-        self.inner
+        if let Err(err) = self
+            .inner
             .authorize_session_with_freshness(
                 &verified,
                 SigV4AuthzInput {
@@ -128,10 +182,20 @@ impl RdsDataVerifier {
                 freshness,
             )
             .await
-            .map_err(map_gateway_error)?;
+        {
+            return match err {
+                GatewaySigV4Error::AccessDenied(_) => Ok(RdsDataAuthzOutcome::Denied {
+                    principal,
+                    namespace,
+                    error: map_gateway_error(err),
+                }),
+                other => Err(map_gateway_error(other)),
+            };
+        }
 
-        if let Some(sec_arn) = secret_arn {
-            self.inner
+        if let Some(sec_arn) = secret_arn
+            && let Err(err) = self
+                .inner
                 .authorize_session_with_freshness(
                     &verified,
                     SigV4AuthzInput {
@@ -149,21 +213,17 @@ impl RdsDataVerifier {
                     freshness,
                 )
                 .await
-                .map_err(map_gateway_error)?;
+        {
+            return match err {
+                GatewaySigV4Error::AccessDenied(_) => Ok(RdsDataAuthzOutcome::Denied {
+                    principal,
+                    namespace,
+                    error: map_gateway_error(err),
+                }),
+                other => Err(map_gateway_error(other)),
+            };
         }
 
-        let namespace = verified.namespace().to_owned();
-        let principal = verified
-            .session
-            .authz_principal()
-            .map(contracts::authz::Principal::userid)
-            .filter(|uid| !uid.is_empty())
-            .or_else(|| {
-                let uid = verified.session.user_id();
-                (!uid.is_empty()).then_some(uid)
-            })
-            .unwrap_or(verified.access_key.as_str())
-            .to_owned();
         let secret_creds = SecretLookupCreds {
             access_key: verified.access_key.clone(),
             secret_key: Zeroizing::new(
@@ -180,12 +240,12 @@ impl RdsDataVerifier {
                 .session_token
                 .map(|t| Zeroizing::new(t.to_owned())),
         };
-        Ok(RdsDataIdentity {
+        Ok(RdsDataAuthzOutcome::Allowed(RdsDataIdentity {
             access_key: verified.access_key,
             principal,
             namespace,
             secret_creds,
-        })
+        }))
     }
 }
 

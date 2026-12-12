@@ -13,7 +13,7 @@ use crate::auto_rag::{
 };
 use contracts::{
     auto_rag::DocChunkIndexRecord,
-    table::{AttributeValue, Item, TableName},
+    table::{AttributeValue, BatchWriteOp, Item, TableId, TableName, TableSchema},
 };
 use model::{Error, Result};
 use std::{
@@ -24,11 +24,41 @@ use std::{
 impl AutoRagIndexer<'_> {
     /// Incrementally chunk, diff, optionally embed, and upsert object chunks into `target_table`.
     pub fn index_object(&self, req: IndexObjectRequest<'_>) -> Result<IndexedObjectOutcome> {
-        validate_object_request(&req)?;
-
         let table_name = TableName::parse(&req.policy.target_table)?;
         let schema = self.target.get_table_schema_by_name(&table_name)?;
-        let attrs = resolve_table_attrs(&schema, req.policy)?;
+        self.index_object_into_schema(req, &schema)
+    }
+
+    /// Incrementally chunk, diff, optionally embed, and upsert object chunks into an explicit
+    /// generation `target_table_id` (for staging generation `n+1` backfills).
+    pub fn index_object_into_table_id(
+        &self,
+        req: IndexObjectRequest<'_>,
+        target_table_id: TableId,
+    ) -> Result<IndexedObjectOutcome> {
+        let schema = self.target.get_table_schema_by_id(target_table_id)?;
+        self.index_object_into_schema(req, &schema)
+    }
+
+    fn index_object_into_schema(
+        &self,
+        req: IndexObjectRequest<'_>,
+        schema: &TableSchema,
+    ) -> Result<IndexedObjectOutcome> {
+        let (ops, outcome) = self.plan_object_write_ops(req, schema)?;
+        apply_batch_ops(self.target, schema.id, ops)?;
+        Ok(outcome)
+    }
+
+    /// Plan incremental chunk write operations and resulting [`IndexedObjectOutcome`]
+    /// for an explicit `schema` without yet committing the [`BatchWriteOp`]s.
+    pub(crate) fn plan_object_write_ops(
+        &self,
+        req: IndexObjectRequest<'_>,
+        schema: &TableSchema,
+    ) -> Result<(Vec<BatchWriteOp>, IndexedObjectOutcome)> {
+        validate_object_request(&req)?;
+        let attrs = resolve_table_attrs(schema, req.policy)?;
 
         let source_chunks: Vec<SourceChunk<'_>> = match req.exact_source_chunks {
             Some(chunks) => diff::from_exact_source_chunks(chunks),
@@ -41,7 +71,7 @@ impl AutoRagIndexer<'_> {
         let diff_res = diff::diff_source_chunks(old_hashes, &source_chunks);
 
         let pk = object_partition_key(req.bucket, req.object_key);
-        let existing_items = query_object_items(self.target, &schema, &pk)?;
+        let existing_items = query_object_items(self.target, schema, &pk)?;
 
         let mut planned = plan_chunks(&req, &source_chunks);
         if diff_res.exact_match
@@ -51,11 +81,14 @@ impl AutoRagIndexer<'_> {
                 .prev_record
                 .map(|r| r.chunk_item_keys.clone())
                 .unwrap_or_default();
-            return Ok(IndexedObjectOutcome {
-                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
-                indexed_chunks: 0,
-                skipped_unchanged_chunks: existing_items.len() as u64,
-            });
+            return Ok((
+                Vec::new(),
+                IndexedObjectOutcome {
+                    record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                    indexed_chunks: 0,
+                    skipped_unchanged_chunks: existing_items.len() as u64,
+                },
+            ));
         }
 
         let (by_sk, by_body) = index_existing_items(existing_items, &attrs, &planned);
@@ -73,13 +106,14 @@ impl AutoRagIndexer<'_> {
 
         let (ops, chunk_item_keys, indexed_chunks) =
             build_chunk_write_ops(&req, &attrs, &pk, planned, by_sk);
-        apply_batch_ops(self.target, schema.id, ops)?;
-
-        Ok(IndexedObjectOutcome {
-            record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
-            indexed_chunks,
-            skipped_unchanged_chunks,
-        })
+        Ok((
+            ops,
+            IndexedObjectOutcome {
+                record: build_chunk_record(&req, diff_res.new_hashes, chunk_item_keys),
+                indexed_chunks,
+                skipped_unchanged_chunks,
+            },
+        ))
     }
 }
 
@@ -172,13 +206,10 @@ fn plan_chunks<'src>(
     let format = ContentFormat::detect(req.content_type, req.object_key);
     let mut planned = Vec::new();
     for src in source_chunks {
-        let src_hash = src.blake3_hex.as_str();
-        if chunker::is_likely_binary(src.bytes) {
-            continue;
-        }
-        let Ok(text) = std::str::from_utf8(src.bytes) else {
+        let Some(text) = src.as_text() else {
             continue;
         };
+        let src_hash = src.blake3_hex.as_str();
         let chunks = chunker::chunk_text(
             text,
             format,
@@ -596,5 +627,124 @@ mod tests {
         assert!(PolicyRevisionSuperseded::is_err(&error));
         assert_eq!(*embedder.calls.lock(), [vec!["first"], vec!["second"]]);
         assert!(planned[1..].iter().all(|slot| slot.cached_emb.is_none()));
+    }
+
+    fn plan_test_policy() -> Result<contracts::auto_rag::AutoRagPolicy> {
+        contracts::auto_rag::CreateAutoRagPolicyReq {
+            policy_id: "plan-utf8-policy".into(),
+            source_bucket: "docs".into(),
+            prefix_filter: "guides/".into(),
+            target_table: "rag_plan_utf8_tbl".into(),
+            vector_index_name: None,
+            sparse_index_name: Some("rag_bm25".into()),
+            chunk_tokens: 64,
+            chunk_overlap: 0,
+            sparse_bm25: true,
+            dense_embed: None,
+            max_object_bytes: 1024 * 1024,
+            enabled: true,
+        }
+        .into_policy(1_700_000_000_000)
+    }
+
+    #[test]
+    fn plan_chunks_preserves_full_cjk_coverage_across_mid_codepoint_exact_splits() -> Result<()> {
+        let policy = plan_test_policy()?;
+        let doc = "감자 스토리지 자동 인덱싱 문서입니다.\n\n다국어 텍스트 日本語と한국어와 🚀 이모지를 포함한 본문이 바이트 경계에서 분할되어도 손실이 없어야 합니다.";
+        let raw = doc.as_bytes();
+
+        // Contiguous single-buffer FastCDC baseline.
+        let contiguous_src =
+            diff::split_fastcdc_source_chunks(raw, model::cdc::FastCdcParams::default());
+        let contiguous_req = IndexObjectRequest {
+            policy: &policy,
+            bucket: "docs",
+            object_key: "guides/cjk.txt",
+            etag: Some("etag-cjk"),
+            content_type: Some("text/plain"),
+            payload: raw,
+            exact_source_chunks: None,
+            prev_record: None,
+            now_ms: 1_700_000_000_000,
+        };
+        let contiguous_planned = plan_chunks(&contiguous_req, &contiguous_src);
+        let contiguous_text: String = contiguous_planned.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(contiguous_text, doc);
+
+        // Split directly inside a 3-byte Korean character and a 4-byte emoji.
+        let split_korean_a = doc.find("다국어").expect("needle present") + 1;
+        let split_korean_b = doc.find("본문").expect("needle present") + 2;
+        assert!(!doc.is_char_boundary(split_korean_a));
+        assert!(!doc.is_char_boundary(split_korean_b));
+
+        let exact_chunks = [
+            vec![],
+            raw[..split_korean_a].to_vec(),
+            vec![],
+            raw[split_korean_a..split_korean_b].to_vec(),
+            raw[split_korean_b..].to_vec(),
+            vec![],
+        ];
+        let exact_src = diff::from_exact_source_chunks(&exact_chunks);
+        let exact_req = IndexObjectRequest {
+            payload: &[],
+            exact_source_chunks: Some(&exact_chunks),
+            ..contiguous_req
+        };
+        let exact_planned = plan_chunks(&exact_req, &exact_src);
+        let exact_text: String = exact_planned.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(exact_text, contiguous_text);
+
+        // Also split inside a 4-byte emoji followed by whitespace (chunk_text trims chunk edges,
+        // so verify zero character loss across all non-whitespace text).
+        let split_emoji = doc.find('🚀').expect("emoji present") + 2;
+        assert!(!doc.is_char_boundary(split_emoji));
+        let emoji_chunks = [raw[..split_emoji].to_vec(), raw[split_emoji..].to_vec()];
+        let emoji_src = diff::from_exact_source_chunks(&emoji_chunks);
+        let emoji_planned = plan_chunks(
+            &IndexObjectRequest {
+                payload: &[],
+                exact_source_chunks: Some(&emoji_chunks),
+                ..contiguous_req
+            },
+            &emoji_src,
+        );
+        let strip_ws = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let emoji_joined: String = emoji_planned.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(strip_ws(&emoji_joined), strip_ws(&contiguous_text));
+        assert!(emoji_joined.contains('🚀'));
+        Ok(())
+    }
+
+    #[test]
+    fn plan_chunks_skips_truncated_invalid_utf8_and_empty_inputs_consistently() -> Result<()> {
+        let policy = plan_test_policy()?;
+        let base_req = IndexObjectRequest {
+            policy: &policy,
+            bucket: "docs",
+            object_key: "guides/edge.txt",
+            etag: Some("etag-edge"),
+            content_type: Some("text/plain"),
+            payload: &[],
+            exact_source_chunks: None,
+            prev_record: None,
+            now_ms: 1_700_000_000_000,
+        };
+
+        // Empty caller chunks.
+        let empty_chunks = [vec![], vec![]];
+        let empty_src = diff::from_exact_source_chunks(&empty_chunks);
+        assert!(plan_chunks(&base_req, &empty_src).is_empty());
+
+        // Single chunk ending mid-codepoint (truncated UTF-8 at EOF).
+        let truncated = ["한글".as_bytes()[..5].to_vec()];
+        let truncated_src = diff::from_exact_source_chunks(&truncated);
+        assert!(plan_chunks(&base_req, &truncated_src).is_empty());
+
+        // Invalid UTF-8 in second chunk must not silently drop only one chunk and index the other.
+        let invalid = [b"valid first chunk".to_vec(), vec![0xFF, 0xFE]];
+        let invalid_src = diff::from_exact_source_chunks(&invalid);
+        assert!(plan_chunks(&base_req, &invalid_src).is_empty());
+        Ok(())
     }
 }

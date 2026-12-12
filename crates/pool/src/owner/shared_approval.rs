@@ -7,9 +7,11 @@ use crate::approval::Shared;
 use model::{Error, Result};
 use std::{path::PathBuf, sync::Arc};
 use volume::{
-    Limits, Store,
+    Address, Limits, Store,
     device::Group,
     journal::{Shard, approval::Checkpoint},
+    page::PageRead,
+    tree::Tree,
 };
 
 const BINDING: &[u8] = b"\x80pool/shared-approval-instance";
@@ -49,6 +51,18 @@ impl<D, const SLOTS: usize> SharedPool<D, SLOTS> {
 }
 
 impl Pool {
+    /// Validate the Pool format and shared approval binding in a committed root.
+    /// The reader needs only immutable B-tree pages and never opens the serving store.
+    pub fn check_committed_shared_binding(root: Address, reader: &impl PageRead) -> Result<()> {
+        let tree = Tree::new(Some(root));
+        format::check(tree.get(reader, FORMAT_KEY)?.as_deref())?;
+        let binding = tree.get(reader, BINDING)?.ok_or_else(|| {
+            Error::Corruption("Pool has no committed shared approval binding".into())
+        })?;
+        decode_binding(&binding)?;
+        Ok(())
+    }
+
     pub(crate) fn has_shared_binding_in(store: &Store) -> Result<bool> {
         Ok(store.get(BINDING)?.is_some())
     }

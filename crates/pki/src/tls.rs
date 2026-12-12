@@ -4,10 +4,13 @@ use rustls::{
     ClientConfig, RootCertStore, ServerConfig,
     client::danger::ServerCertVerifier,
     crypto::{CryptoProvider, WebPkiSupportedAlgorithms},
-    pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject},
+    pki_types::{
+        CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime, pem::PemObject,
+    },
     server::WebPkiClientVerifier,
+    sign::CertifiedKey,
 };
-use std::{net::IpAddr, sync::Arc};
+use std::{net::IpAddr, sync::Arc, time::Duration};
 
 mod cluster_http;
 pub use cluster_http::{
@@ -332,6 +335,61 @@ pub fn peer_writer_identity(client_certificate_pem: &[u8]) -> Result<[u8; 16]> {
     let certificate =
         CertificateDer::from_pem_slice(client_certificate_pem).map_err(|_| invalid())?;
     Ok(writer_id(certificate.as_ref()))
+}
+
+/// Cryptographically verify that `cert_pem` is a valid client certificate chain signed by
+/// `ca_pem` and within its validity period at `now_unix_secs` using the same
+/// [`WebPkiClientVerifier`] enforced during mTLS handshakes.
+pub fn verify_client_cert_chain(ca_pem: &[u8], cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
+    verify_client_chain(parse_root_cert_store(ca_pem)?, cert_pem, now_unix_secs)
+}
+
+/// Verify a client chain using only the first CA certificate, whose fingerprint must match the pin.
+pub fn verify_pinned_client_cert_chain(
+    ca_pem: &[u8],
+    expected_ca_pin: &[u8; 32],
+    cert_pem: &[u8],
+    now_unix_secs: u64,
+) -> Result<()> {
+    let anchor = CertificateDer::from_pem_slice(ca_pem).map_err(|_| invalid())?;
+    if !model::crypto::ct_eq_32(&crate::cert_sha256_pin(anchor.as_ref()), expected_ca_pin) {
+        return Err(Error::InvalidArgument(
+            "committed CA certificate does not match the active cluster CA".into(),
+        ));
+    }
+    let mut roots = RootCertStore::empty();
+    roots.add(anchor).map_err(|_| invalid())?;
+    verify_client_chain(roots, cert_pem, now_unix_secs)
+}
+
+fn verify_client_chain(roots: RootCertStore, cert_pem: &[u8], now_unix_secs: u64) -> Result<()> {
+    let certs = parse_cert_chain(cert_pem)?;
+    let (leaf, intermediates) = certs.split_first().ok_or_else(invalid)?;
+    let verifier =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots), ring_crypto_provider())
+            .build()
+            .map_err(|_| invalid())?;
+    verifier
+        .verify_client_cert(
+            leaf,
+            intermediates,
+            UnixTime::since_unix_epoch(Duration::from_secs(now_unix_secs)),
+        )
+        .map_err(|err| {
+            Error::InvalidArgument(format!("certificate chain verification failed: {err}").into())
+        })?;
+    Ok(())
+}
+
+/// Verify that a PKCS#8 DER private key cryptographically matches the leaf certificate in `cert_pem`.
+pub fn verify_cert_matches_pkcs8_key(cert_pem: &[u8], key_pkcs8_der: &[u8]) -> Result<()> {
+    let certs = parse_cert_chain(cert_pem)?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_pkcs8_der.to_vec()));
+    let certified =
+        CertifiedKey::from_der(certs, key, &ring_crypto_provider()).map_err(|_| invalid())?;
+    certified.keys_match().map_err(|_| {
+        Error::InvalidArgument("private key does not match certificate public key".into())
+    })
 }
 
 #[cfg(test)]

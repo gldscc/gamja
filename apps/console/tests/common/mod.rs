@@ -805,6 +805,12 @@ impl AutoRagRpcHandler for MockAutoRagStateHandler {
                 }))
             }
             AutoRagRpcReq::DrainNow => Ok(AutoRagRpcResp::Drained(0)),
+            AutoRagRpcReq::PutBucketAutoIndex(_)
+            | AutoRagRpcReq::GetBucketAutoIndex { .. }
+            | AutoRagRpcReq::ReconcileBucketAutoIndex { .. }
+            | AutoRagRpcReq::DeleteBucketAutoIndex { .. } => Err(Error::InvalidArgument(
+                "bucket auto-index mock not configured".into(),
+            )),
         }
     }
 }

@@ -6,8 +6,9 @@ mod metadata;
 pub use metadata::{CommandAuditMode, CommandMetadata};
 
 use super::types::{
-    AdvanceClusterEpochCmd, AgentRoleUpdate, DeduplicatedCommand, RecordPromotionAuditCmd,
-    RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd, StoredExternalAuthConfig,
+    AdvanceClusterEpochCmd, AgentRoleUpdate, CreateGenerationTableCmd, DeduplicatedCommand,
+    RecordPromotionAuditCmd, RestoreGroupQuorumCmd, RestoreWormSnapshotCmd, RotateScimTokenCmd,
+    StoredExternalAuthConfig,
 };
 use crate::{
     audit::AuditInput,
@@ -265,6 +266,22 @@ pub enum ControllerCommand {
     /// All-or-nothing: idempotent for identical bindings; any `TableIdConflict` rejects the batch.
     ReservePlatformTableIds {
         records: Vec<PlatformTableIdRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditInput>>,
+    },
+    /// Create a hidden generation table outside `TABLE_CATALOG_TABLE` (invisible to `ListTables`).
+    CreateGenerationTable(Box<CreateGenerationTableCmd>),
+    /// Atomically CAS-swap `table_name: expected_old_table_id -> new_table_id` in `TABLE_CATALOG_TABLE`.
+    SwapTableGeneration {
+        table_name: String,
+        expected_old_table_id: TableId,
+        new_table_id: TableId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        audit: Option<Box<AuditInput>>,
+    },
+    /// Drop an unbound (staging or retired) hidden generation table from `TABLE_GENERATIONS_TABLE`.
+    DropGenerationTable {
+        table_id: TableId,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         audit: Option<Box<AuditInput>>,
     },
