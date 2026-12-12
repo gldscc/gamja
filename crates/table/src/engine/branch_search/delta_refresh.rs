@@ -2,7 +2,7 @@
 
 use super::delta::{
     BranchDelta, BranchDeltaCache, BranchDeltaCacheKey, DeltaCollectReq, ExtractedSparseDoc,
-    LiveBranchRow, check_budget, extract_item_sparse, read_hist_preimage,
+    check_budget, extract_item_sparse, read_hist_preimage, record_shadowed_row,
 };
 use crate::{
     engine::hybrid::{cache::resolve_doc_id_from_snap, codec::SparseDocRecord},
@@ -157,7 +157,7 @@ fn scan_incremental_drift(
             if !seen.insert(key.clone()) {
                 continue;
             }
-            let was_shadowed = existing.shadowed.contains(&key);
+            let was_shadowed = existing.shadowed.contains_key(&key);
             if !was_shadowed {
                 new_shadowed = new_shadowed.saturating_add(1);
                 check_budget(existing.exact_rows.saturating_add(new_shadowed), req.budget)?;
@@ -347,9 +347,10 @@ fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan)
             ids.insert(doc_id);
         }
 
-        let new_live_idx = if !upd.was_shadowed {
-            shadowed.insert(upd.key.clone());
-            if let Some(item) = upd.preimage {
+        let new_live_idx = if upd.was_shadowed {
+            None
+        } else {
+            if let Some(item) = &upd.preimage {
                 let idx = live_rows.len();
                 for mat_arc in dense_matrices.values_mut() {
                     if let Some(mat) = Arc::get_mut(mat_arc)
@@ -367,14 +368,9 @@ fn apply_prepared_updates(delta: &mut BranchDelta, plan: IncrementalRefreshPlan)
                         mv.rows.push((idx, toks.clone()));
                     }
                 }
-                live_rows.push(LiveBranchRow { key: upd.key, item });
                 added_live_row = true;
-                Some(idx)
-            } else {
-                None
             }
-        } else {
-            None
+            record_shadowed_row(shadowed, live_rows, upd.key, upd.preimage)
         };
 
         for sp in upd.sparse_updates {
