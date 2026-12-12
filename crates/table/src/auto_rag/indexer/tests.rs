@@ -1520,6 +1520,10 @@ fn target_admission_and_indexing_reject_incompatible_specs() -> Result<()> {
         |s| s.sparse_indexes[0].attribute = "chunk_index".into(),
         "metadata",
     )?;
+    check(
+        |s| s.sparse_indexes[0].attribute = "policy_id".into(),
+        "metadata",
+    )?;
     check(|s| s.key_schema.sort_key = None, "sort key")?;
     check(|s| s.sparse_indexes.clear(), "missing configured sparse")?;
     check(|s| s.vector_indexes.clear(), "missing configured vector")
@@ -1899,5 +1903,51 @@ fn identical_bytes_across_distinct_sources_rename_reingest_policy_and_empty_boun
     assert_eq!(batch::query_object_items(&target, &schema, &pk_a)?, rows_a);
     assert_eq!(batch::query_object_items(&target, &schema, &pk_b)?, rows_b);
     assert_eq!(out_b.indexed_chunks, 2);
+    Ok(())
+}
+
+#[test]
+fn hybrid_reuse_requires_matching_policy_even_when_text_equals_policy_id() -> Result<()> {
+    struct ModelA;
+    impl ChunkEmbedder for ModelA {
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>> {
+            Ok(vec![vec![-1.0; 4]; texts.len()])
+        }
+    }
+
+    let policy_a = recovery_policy(Some(4))?;
+    let mut policy_b = policy_a.clone();
+    policy_b.policy_id = "second-policy".into();
+    policy_b.dense_embed.as_mut().unwrap().model = "second-model".into();
+    let schema = default_rag_table_schema(TableId(914), &policy_a)?;
+
+    // Repeated text equal to B's ID must not authorize reuse of A's vectors.
+    let chunks = vec![policy_b.policy_id.as_bytes().to_vec(); 2];
+    let req_a = exact_chunk_request(&policy_a, &chunks);
+    let req_b = exact_chunk_request(&policy_b, &chunks);
+    let pk = object_partition_key(req_b.bucket, req_b.object_key);
+    let cdc = FastCdcParams::default();
+    let target = PartialAckTarget::with_schema(&schema, None)?;
+    AutoRagIndexer::new(&target, &ModelA, cdc).index_object(req_a)?;
+
+    let fresh = PartialAckTarget::with_schema(&schema, None)?;
+    AutoRagIndexer::new(&fresh, &CountingDenseEmbedder::new(4), cdc).index_object(req_b)?;
+    let expected = batch::query_object_items(&fresh, &schema, &pk)?;
+    assert_eq!(expected.len(), 2);
+    assert_ne!(batch::query_object_items(&target, &schema, &pk)?, expected);
+
+    let model_b = CountingDenseEmbedder::new(4);
+    let indexer = AutoRagIndexer::new(&target, &model_b, cdc);
+    let updated = indexer.index_object(req_b)?;
+    assert_eq!(batch::query_object_items(&target, &schema, &pk)?, expected);
+    assert_eq!(model_b.take_embedded_texts(), [policy_b.policy_id.as_str()]);
+
+    let repeated = indexer.index_object(IndexObjectRequest {
+        prev_record: Some(&updated.record),
+        ..req_b
+    })?;
+    assert_eq!(repeated.skipped_unchanged_chunks, 2);
+    assert!(model_b.take_embedded_texts().is_empty());
+    assert_eq!(batch::query_object_items(&target, &schema, &pk)?, expected);
     Ok(())
 }

@@ -309,6 +309,14 @@ fn is_canonical_usize(raw: &str, expected: usize) -> bool {
         && raw.parse::<usize>().ok() == Some(expected)
 }
 
+fn matches_source_identity(item: &Item, req: &IndexObjectRequest<'_>) -> bool {
+    use crate::auto_rag::schema::chunk_fields::{BUCKET, OBJECT_KEY, POLICY_ID};
+
+    matches!(item.get(POLICY_ID), Some(AttributeValue::S(v)) if v == &req.policy.policy_id)
+        && matches!(item.get(BUCKET), Some(AttributeValue::S(v)) if v == req.bucket)
+        && matches!(item.get(OBJECT_KEY), Some(AttributeValue::S(v)) if v == req.object_key)
+}
+
 fn fast_path_matches_target(
     req: &IndexObjectRequest<'_>,
     attrs: &ResolvedRagTableAttrs,
@@ -366,22 +374,7 @@ fn fast_path_matches_target(
         {
             return false;
         }
-        if !attrs.payload_overrides("bucket")
-            && !matches!(item.get("bucket"), Some(AttributeValue::S(v)) if v == req.bucket)
-        {
-            return false;
-        }
-        if !attrs.payload_overrides("object_key")
-            && !matches!(item.get("object_key"), Some(AttributeValue::S(v)) if v == req.object_key)
-        {
-            return false;
-        }
-        if !attrs.payload_overrides("policy_id")
-            && !matches!(
-                item.get("policy_id"),
-                Some(AttributeValue::S(v)) if v == &req.policy.policy_id
-            )
-        {
+        if !matches_source_identity(item, req) {
             return false;
         }
         if !attrs.payload_overrides("chunk_index")
@@ -452,22 +445,7 @@ fn index_existing_items(
             continue;
         };
         let sk = sk.clone();
-        let same_identity = (attrs.payload_overrides("policy_id")
-            || matches!(
-                item.get("policy_id"),
-                Some(AttributeValue::S(v)) if v == &req.policy.policy_id
-            ))
-            && (attrs.payload_overrides("bucket")
-                || matches!(
-                    item.get("bucket"),
-                    Some(AttributeValue::S(v)) if v == req.bucket
-                ))
-            && (attrs.payload_overrides("object_key")
-                || matches!(
-                    item.get("object_key"),
-                    Some(AttributeValue::S(v)) if v == req.object_key
-                ));
-        let body_matches_plan = same_identity
+        let body_matches_plan = matches_source_identity(&item, req)
             && matches!(
                 item.get(&attrs.body_attr),
                 Some(AttributeValue::S(body)) if expected_hashes_by_body
