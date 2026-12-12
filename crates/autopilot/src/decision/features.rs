@@ -1,7 +1,7 @@
 //! Deterministic cluster feature extraction for Plane 1 Decision AI.
 
 use crate::{coalescer::AlertEvent, playbooks::EvidenceBundle};
-use contracts::events::EventSeverity;
+use contracts::{events::EventSeverity, security_shield::RansomwareAlertPayload};
 use serde::{Deserialize, Serialize};
 
 /// Deterministic feature vector extracted from alerts, Tier-0 evidence, and optional snapshots.
@@ -174,9 +174,7 @@ impl ClusterFeatureVector {
             self.ransom_note_detected |= flag;
         }
         if obj.contains_key("burst_ops")
-            && let Ok(payload) = serde_json::from_value::<
-                contracts::security_shield::RansomwareAlertPayload,
-            >(value.clone())
+            && let Ok(payload) = RansomwareAlertPayload::deserialize(value)
         {
             self.definite_ransomware_signal |= payload.has_ransomware_signal();
         }
@@ -417,6 +415,45 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn burst_features_survive_unrelated_node_telemetry() {
+        let mut value = json!({
+            "principal_id": "user:test", "bucket": "docs", "burst_ops": 32,
+            "burst_bytes": 1048576, "observed_ratio_pct": 99, "window_secs": 30,
+            "pre_infection_generation": 42, "sample_keys": ["report"],
+            "detected_at_ms": 1700000000000u64, "delete_ops": 1, "extension_mutated_ops": 1
+        });
+        let mut expected = ClusterFeatureVector::default();
+        expected.merge_json(&value);
+        assert!(expected.definite_ransomware_signal);
+        assert_eq!((expected.burst_ops, expected.delete_ops), (32, 1));
+
+        // Extra keys invalidate the strict payload but must preserve field-wise extraction.
+        value["nodes"] = serde_json::Value::Array(vec![
+            json!({"state": "offline", "metrics": {"samples": [1, 2, 3]}});
+            256
+        ]);
+        let mut actual = ClusterFeatureVector::default();
+        actual.merge_json(&value);
+        expected.offline_nodes = 256;
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn partial_burst_merges_valid_fields_without_inventing_a_signal() {
+        let mut features = ClusterFeatureVector::default();
+        features.merge_json(&json!({
+            "burst_ops": u64::MAX, "delete_ops": 1, "extension_mutated_ops": "invalid",
+            "ransom_note_detected": "true"
+        }));
+        assert_eq!(features.burst_ops, u32::MAX);
+        assert!(!features.definite_ransomware_signal);
+
+        features.merge_json(&json!({"burst_ops": null, "extension_mutated_ops": 1}));
+        assert_eq!(features.burst_ops, u32::MAX);
+        assert!(features.definite_ransomware_signal);
     }
 
     #[test]
