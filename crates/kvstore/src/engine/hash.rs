@@ -1,6 +1,6 @@
 //! Hash commands: `HGET`, `HSET`, `HMGET`, `HGETALL`, `HDEL`, `HINCRBY`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use bytes::Bytes;
 use contracts::table::{
@@ -8,21 +8,13 @@ use contracts::table::{
 };
 
 use super::schema::{
-    self, ATTR_PK, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
+    self, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
 
 const MAX_HASH_TX_FIELDS: usize = MAX_TRANSACT_WRITE_ITEMS - 2;
-
-fn build_hash_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
-    let mut item = BTreeMap::new();
-    item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk.to_owned()));
-    item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
-    item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val));
-    item
-}
 
 /// `HGET key field`
 pub fn cmd_hget(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValue {
@@ -158,7 +150,7 @@ fn hset_chunk(
         for (sk, val) in planned {
             actions.push(TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: build_hash_item(pk, sk, val.to_vec()),
+                item: schema::binary_item(pk, sk, val.to_vec()),
                 condition: None,
             });
         }
@@ -484,7 +476,7 @@ pub fn cmd_hincrby(engine: &KvEngine, ks: &Keyspace, args: &[Bytes]) -> RespValu
         let mut actions = vec![
             TransactWriteAction::Put {
                 table_id: engine.table_id(),
-                item: build_hash_item(&pk, sk, next_val.to_string().into_bytes()),
+                item: schema::binary_item(&pk, sk, next_val.to_string().into_bytes()),
                 condition: None,
             },
             TransactWriteAction::Put {

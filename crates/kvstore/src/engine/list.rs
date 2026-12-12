@@ -9,19 +9,11 @@ use contracts::table::{
 };
 
 use super::schema::{
-    self, ATTR_PK, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
+    self, ATTR_SK, ATTR_VAL, ERR_WRONGTYPE, KeyMeta, KeyType, Keyspace, MAX_CMD_KEYS,
 };
 use super::storage::{MAX_TX_CONFLICT_RETRIES, WriteErr, conflict_err};
 use super::{KvEngine, QuerySkFilter, arity_err};
 use crate::resp::RespValue;
-
-fn build_list_item(pk: &str, sk: String, val: Vec<u8>) -> Item {
-    let mut item = BTreeMap::new();
-    item.insert(ATTR_PK.to_owned(), AttributeValue::S(pk.to_owned()));
-    item.insert(ATTR_SK.to_owned(), AttributeValue::S(sk));
-    item.insert(ATTR_VAL.to_owned(), AttributeValue::B(val));
-    item
-}
 
 /// `LPUSH key element [element ...]` / `RPUSH key element [element ...]`
 pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) -> RespValue {
@@ -93,7 +85,7 @@ pub fn cmd_push(engine: &KvEngine, ks: &Keyspace, args: &[Bytes], left: bool) ->
             };
             meta.len = meta.len.saturating_add(1);
             let sk = schema::list_sk(meta.version, seq);
-            items.push(build_list_item(&pk, sk, elem.to_vec()));
+            items.push(schema::binary_item(&pk, sk, elem.to_vec()));
         }
 
         let cond = schema::meta_cas_condition(raw_meta.as_ref());
