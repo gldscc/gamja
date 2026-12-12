@@ -14,9 +14,9 @@ use crate::{
             ItemTransition, SecondaryProjections, apply_item_transition, load_split_state_tx,
         },
         split_codec::{
-            MAX_SPLIT_SNAPSHOT_BYTES, SplitSnapshotRow, append_split_snapshot_raw_row,
-            append_split_snapshot_row, begin_split_snapshot, decode_split_snapshot, row_pk_bounds,
-            validate_split_range,
+            DecodedSplitSnapshot, MAX_SPLIT_SNAPSHOT_BYTES, SplitSnapshotRow,
+            append_split_snapshot_raw_row, append_split_snapshot_row, begin_split_snapshot,
+            decode_split_snapshot, row_pk_bounds, validate_split_range, verified_split_key,
         },
         split_reconcile::{
             ScopedSlabPin, SplitReconcileWindow, SplitWriteBudget, apply_split_seal_transition,
@@ -31,7 +31,14 @@ use contracts::table::{
     SplitPurgePage, SplitPurgeReq, SplitSealReq, TableConflict, TableId, TableKey, TableSchema,
 };
 use model::{Error, Result};
+#[cfg(test)]
 use std::sync::Arc;
+
+struct VerifiedSlabRow<'a> {
+    key: TableKey,
+    raw: &'a [u8],
+    pin: ScopedSlabPin<'a>,
+}
 
 const MAX_MEDIAN_RESERVOIR_KEYS: usize = 1024;
 /// Default page ceiling (`4 MiB`) for cursor-paginated partition split export (`SF-76`).
@@ -223,6 +230,7 @@ impl TableEngine {
         };
         self.bridge.before_write(&ctx)?;
 
+        let mut pinned = self.prepare_pinned_rows(&parsed)?.into_iter();
         match self.get_table_schema(table_id) {
             Ok(existing) if existing.schema_version < parsed.schema.schema_version => {
                 self.sync_table_schema_revision(&parsed.schema)?;
@@ -291,8 +299,11 @@ impl TableEngine {
                                 },
                             )?;
                         }
-                        SplitSnapshotRow::PinnedSlabRaw { key, raw } => {
-                            self.import_pinned_slab_row(tx, &schema, key, raw, now_ms)?;
+                        SplitSnapshotRow::PinnedSlabRaw { .. } => {
+                            let row = pinned
+                                .next()
+                                .ok_or_else(|| Error::corruption("missing validated split row"))?;
+                            self.import_pinned_slab_row(tx, &schema, row, now_ms)?;
                         }
                     }
                     cur += 1;
@@ -312,17 +323,37 @@ impl TableEngine {
         Ok(total)
     }
 
+    // Check the entire page before creating a table, binding a fence or committing
+    // the first batch. Keep only the pins and exact keys, not expanded slab items.
+    fn prepare_pinned_rows<'a>(
+        &'a self,
+        page: &'a DecodedSplitSnapshot,
+    ) -> Result<Vec<VerifiedSlabRow<'a>>> {
+        let slab = self.slab_port().as_ref();
+        let mut rows = Vec::new();
+        for row in &page.rows {
+            let SplitSnapshotRow::PinnedSlabRaw { key, raw } = row else {
+                continue;
+            };
+            let ptrs = decode_slab_row_ptrs(raw)?;
+            let pin = ScopedSlabPin::pin_batch(slab, &ptrs)?;
+            let item =
+                crate::engine::codec::decode_row_with(raw, slab, page.schema.max_item_bytes())?;
+            let key = verified_split_key(&page.schema, key, &item)?;
+            rows.push(VerifiedSlabRow { key, raw, pin });
+        }
+        Ok(rows)
+    }
+
     fn import_pinned_slab_row(
         &self,
         tx: &mut crate::engine::write_tx::TableWriteTx,
         schema: &TableSchema,
-        key: &TableKey,
-        raw: &[u8],
+        row: VerifiedSlabRow<'_>,
         now_ms: u64,
     ) -> Result<()> {
-        let ptrs = decode_slab_row_ptrs(raw)?;
-        let slab = Arc::clone(tx.slab_port_arc());
-        let pin_guard = ScopedSlabPin::pin_batch(slab.as_ref(), &ptrs)?;
+        let key = &row.key;
+        let raw = row.raw;
         if SecondaryProjections::for_schema(schema).is_empty() {
             let r_key = keys::row_key(schema.id, key)?;
             let old_raw = tx.get(&r_key)?;
@@ -344,13 +375,9 @@ impl TableEngine {
                 .saturating_add(new_bytes);
             crate::engine::projection::save_counters_tx(tx, schema.id, &counters)?;
         } else {
-            // Decode solely in memory to project secondary indexes while persisting the
-            // already-encoded zero-copy `raw` Slab pointer row directly (zero re-upload,
-            // zero double-pin Slab leak).
-            let item = decode_row_from_snapshot_with_limit(
-                tx.snapshot_ref()
-                    .ok_or_else(|| Error::from(TableConflict::SnapshotReleased))?,
-                slab.as_ref(),
+            // Re-read one pinned item at a time for secondary projections.
+            let item = crate::engine::codec::decode_row_from_write_tx_with_limit(
+                tx,
                 raw,
                 schema.max_item_bytes(),
             )?;
@@ -379,7 +406,7 @@ impl TableEngine {
                 },
             )?;
         }
-        let pinned = pin_guard.transfer_to_tx();
+        let pinned = row.pin.transfer_to_tx();
         tx.track_staged_extents(&pinned);
         Ok(())
     }

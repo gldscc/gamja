@@ -393,3 +393,111 @@ fn cleanup(cluster: &K4TableCluster, id: TableId) -> Result<()> {
     }
     Ok(())
 }
+
+fn pinned_page(schema: &TableSchema, rows: &[(&TableKey, &[u8])]) -> Result<Vec<u8>> {
+    let (mut page, last, count) = begin_split_snapshot(schema, 1, &[], None, None)?;
+    page[last] = 1;
+    page[count..count + 4].copy_from_slice(&(rows.len() as u32).to_be_bytes());
+    for (key, raw) in rows {
+        append_split_snapshot_raw_row(&mut page, key, raw)?;
+    }
+    Ok(page)
+}
+
+#[test]
+fn invalid_pinned_pages_unwind_before_publication_across_promotion() -> Result<()> {
+    let mut cluster = K4TableCluster::new("split-pinned-validation")?;
+    assert!(cluster.shard_count() >= 4);
+    let cases = schemas();
+    for (case, mut schema) in [platform_schema(cases[0].clone()), cases[7].clone()]
+        .into_iter()
+        .enumerate()
+    {
+        let id = TableId(1685 + case as u64);
+        schema.id = id;
+        assert_eq!(
+            SecondaryProjections::for_schema(&schema).is_empty(),
+            case == 0
+        );
+        let key = tkey("row", Some(1));
+        let other = tkey("wrong", Some(1));
+        let mut item = large_item("row", 42);
+        item.insert("sk".into(), AttributeValue::N("1.00".into()));
+        for engine in &cluster.primary_engines {
+            engine.create_table(&schema)?;
+        }
+        put(&cluster.primary_engines[0], id, item.clone())?;
+        let raw = cluster.primary_stores[0]
+            .snapshot()?
+            .get(&keys::row_key(id, &key)?)?
+            .unwrap();
+        assert!(!decode_slab_row_ptrs(&raw)?.is_empty());
+        let valid = pinned_page(&schema, &[(&key, &raw)])?;
+        let mut inline = vec![0];
+        inline.extend(crate::engine::codec::encode_item_bytes(&make_item(
+            "row", 1, 42, "tag", "title", None, None,
+        ))?);
+        let mut expired = raw.to_vec();
+        crate::engine::codec::mark_row_expired(&mut expired)?;
+        let malformed = [
+            pinned_page(&schema, &[(&other, &inline)])?,
+            pinned_page(&schema, &[(&key, &[])])?,
+            pinned_page(&schema, &[(&key, &raw[..raw.len() - 1])])?,
+            pinned_page(&schema, &[(&key, &expired)])?,
+            // The second descriptor must unwind both the current and preceding pins.
+            pinned_page(&schema, &[(&key, &raw), (&other, &raw)])?,
+        ];
+        let reserved = pinned_page(&schema, &[(&tkey("__reserved", Some(1)), &raw)])?;
+        let oversized = pinned_page(
+            &crate::test_support::simple_schema(TableId(1690), "small", "pk", true),
+            &[(&key, &raw)],
+        )?;
+
+        for round in 0..2 {
+            for shard in 1..cluster.shard_count() {
+                let engine = &cluster.primary_engines[shard];
+                let generations = || -> Result<_> {
+                    Ok((
+                        cluster.primary_stores[shard].generation()?,
+                        cluster.follower_stores[shard].generation()?,
+                    ))
+                };
+                let before = generations()?;
+                for page in &malformed {
+                    assert!(matches!(
+                        engine.import_range_snapshot_for_op(page, 99),
+                        Err(Error::Corruption(_))
+                    ));
+                }
+                assert!(matches!(
+                    engine.import_range_snapshot_for_op(&reserved, 99),
+                    Err(Error::InvalidArgument(_))
+                ));
+                assert!(engine.import_range_snapshot_for_op(&oversized, 99).is_err());
+                assert!(matches!(
+                    engine.get_table_schema(TableId(1690)),
+                    Err(Error::NotFound)
+                ));
+                assert_eq!(generations()?, before);
+                assert_eq!(engine.table_metrics(id)?.item_count, round);
+                assert!(get(engine, id, other.clone(), true)?.is_none());
+            }
+            import_pages(&cluster, &valid, &valid)?;
+            let keys = vec![vec![key.clone()]; cluster.shard_count()];
+            assert_primary_to_follower_failover_parity(&mut cluster, id, &keys)?;
+            std::mem::swap(&mut cluster.primary_paths, &mut cluster.follower_paths);
+            cluster.restart();
+            for engine in cluster
+                .primary_engines
+                .iter()
+                .chain(&cluster.follower_engines)
+            {
+                assert_eq!(get(engine, id, key.clone(), true)?.as_ref(), Some(&item));
+                assert_eq!(engine.table_metrics(id)?.item_count, 1);
+                assert!(get(engine, id, other.clone(), true)?.is_none());
+            }
+        }
+        cleanup(&cluster, id)?;
+    }
+    Ok(())
+}

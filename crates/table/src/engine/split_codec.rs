@@ -226,6 +226,22 @@ impl<'a> SplitSnapshotHeader<'a> {
     }
 }
 
+pub(super) fn verified_split_key(
+    schema: &TableSchema,
+    key: &TableKey,
+    item: &Item,
+) -> Result<TableKey> {
+    // Ordered keys normalize numbers (10 can decode as 1e1). Verify row
+    // identity, then retain the exact item key required by projection.
+    let item_key = TableKey::from_item(item, &schema.key_schema)?;
+    if &item_key != key && keys::row_key(schema.id, &item_key)? != keys::row_key(schema.id, key)? {
+        return Err(Error::corruption(
+            "split snapshot row key mismatches item key",
+        ));
+    }
+    Ok(item_key)
+}
+
 pub(super) fn decode_split_snapshot(
     header: SplitSnapshotHeader<'_>,
 ) -> Result<DecodedSplitSnapshot> {
@@ -293,16 +309,7 @@ pub(super) fn decode_split_snapshot(
             });
         } else {
             let item = decode_item_bytes_with_limit(payload, schema.max_item_bytes())?;
-            // Ordered keys normalize numbers (10 can decode as 1e1). Verify row
-            // identity, then retain the exact item key required by projection.
-            let item_key = TableKey::from_item(&item, &schema.key_schema)?;
-            if item_key != key
-                && keys::row_key(schema.id, &item_key)? != keys::row_key(schema.id, &key)?
-            {
-                return Err(Error::corruption(
-                    "split snapshot row key mismatches item key",
-                ));
-            }
+            let item_key = verified_split_key(&schema, &key, &item)?;
             rows.push(SplitSnapshotRow::InlineItem {
                 key: item_key,
                 item,
