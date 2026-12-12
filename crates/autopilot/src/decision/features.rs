@@ -48,6 +48,39 @@ pub struct ClusterFeatureVector {
     pub definite_ransomware_signal: bool,
 }
 
+/// Ephemeral, typed reduction of successful Tier-0 observations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PreflightFeatures {
+    metrics: ClusterFeatureVector,
+    placement: Placement,
+    has_latency: bool,
+}
+
+impl PreflightFeatures {
+    pub(crate) fn observe(&mut self, value: &serde_json::Value) {
+        self.has_latency |= self.metrics.merge_input(value, &mut self.placement);
+        if !self
+            .placement
+            .bound_preflight(crate::playbooks::MAX_EVIDENCE_VALUE_BYTES)
+        {
+            self.metrics.group_id = None;
+            self.metrics.standby_replica_id = None;
+        }
+        for id in [
+            &mut self.metrics.group_id,
+            &mut self.metrics.standby_replica_id,
+            &mut self.metrics.principal_id,
+            &mut self.metrics.bucket,
+        ] {
+            if id.as_ref().is_some_and(|s| {
+                s.len() > crate::playbooks::MAX_EVIDENCE_VALUE_BYTES || s.contains("[REDACTED:")
+            }) {
+                *id = None;
+            }
+        }
+    }
+}
+
 impl ClusterFeatureVector {
     /// Extract a deterministic feature vector from an alert, optional preflight evidence,
     /// and optional cluster telemetry snapshot JSON.
@@ -64,23 +97,33 @@ impl ClusterFeatureVector {
         evidence: Option<&EvidenceBundle>,
         snapshot: Option<&serde_json::Value>,
     ) -> (Self, Placement) {
-        let mut placement = Placement::default();
+        let PreflightFeatures {
+            metrics,
+            mut placement,
+            mut has_latency,
+        } = evidence
+            .map(|bundle| bundle.features.as_ref().clone())
+            .unwrap_or_default();
+        // Metrics accumulate by maximum or logical OR. Alert identifiers
+        // take precedence over preflight hints, then snapshot hints.
         let mut features = Self {
             subject: alert.subject.clone(),
             severity: alert.severity,
             kind: normalize_kind(&alert.event_type),
-            ..Self::default()
+            group_id: None,
+            standby_replica_id: None,
+            principal_id: None,
+            bucket: None,
+            ..metrics
         };
-
-        let mut has_latency = features.merge_input(&alert.details, &mut placement);
-
-        if let Some(bundle) = evidence {
-            for item in &bundle.items {
-                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&item.summary) {
-                    has_latency |= features.merge_input(&parsed, &mut placement);
-                }
-            }
+        has_latency |= features.merge_input(&alert.details, &mut placement);
+        if features.sub_quorum_groups == 0 || !alert.details.is_object() {
+            features.group_id = features.group_id.or(metrics.group_id);
+            features.standby_replica_id =
+                features.standby_replica_id.or(metrics.standby_replica_id);
         }
+        features.principal_id = features.principal_id.or(metrics.principal_id);
+        features.bucket = features.bucket.or(metrics.bucket);
 
         if let Some(snap) = snapshot {
             has_latency |= features.merge_input(snap, &mut placement);
@@ -350,7 +393,7 @@ fn parse_latency_hint_ms(summary: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::playbooks::{EvidenceItem, PlaybookKind};
+    use crate::playbooks::PlaybookKind;
     use serde_json::json;
 
     fn mk_alert(subject: &str, event_type: &str, details: serde_json::Value) -> AlertEvent {
@@ -518,13 +561,14 @@ mod tests {
             "io.gamja.disk.io_slow",
             json!({"credit_stalls": 7, "scrub_lag_pct": 30}),
         );
+        let mut features = PreflightFeatures::default();
+        features.observe(&json!({"nodes":[{"node_id":"node-03","state":"degraded","committed_bytes":850,"capacity_bytes":1000,"mem_used_bytes":600,"mem_budget_bytes":1000,"p99_latency_ms":310}]}));
         let ev = EvidenceBundle {
+            features: Box::new(features),
             playbook: PlaybookKind::DiskIoSlow,
-            items: vec![EvidenceItem {
-                tool: "get_node_metrics".into(),
-                summary: json!({"nodes":[{"node_id":"node-03","state":"degraded","committed_bytes":850,"capacity_bytes":1000,"mem_used_bytes":600,"mem_budget_bytes":1000,"p99_latency_ms":310}]}).to_string(),
-            }],
-            truncated: false, zero_data_payload_reads: true,
+            items: Vec::new(),
+            truncated: false,
+            zero_data_payload_reads: true,
         };
         let fv = ClusterFeatureVector::extract(
             &alert,

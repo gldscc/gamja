@@ -7,11 +7,11 @@ use crate::{
 };
 use serde_json::Value;
 
-struct Backend;
+struct Backend(Result<Value, String>);
 
 impl ClusterBackend for Backend {
     fn execute_tier0<'a>(&'a self, _: &'a Tier0Tool) -> BoxFuture<'a, Result<Value, String>> {
-        Box::pin(async { Ok(Value::Null) })
+        Box::pin(async { self.0.clone() })
     }
 
     fn execute_tier1<'a>(
@@ -37,8 +37,8 @@ impl ClusterBackend for Backend {
     }
 }
 
-async fn evaluate(engine: &mut DecisionEngine, kind: &str) -> DecisionEvalResult {
-    let alert = AlertEvent {
+fn test_alert(kind: &str, summary: &str) -> AlertEvent {
+    AlertEvent {
         event_id: "event".into(),
         cluster: "cluster".into(),
         zone: "zone".into(),
@@ -46,16 +46,28 @@ async fn evaluate(engine: &mut DecisionEngine, kind: &str) -> DecisionEvalResult
         event_type: kind.into(),
         severity: Default::default(),
         timestamp_ms: 1234,
-        summary: String::new(),
+        summary: summary.into(),
         details: Value::Null,
-    };
+    }
+}
+
+async fn evaluate(engine: &mut DecisionEngine, kind: &str) -> DecisionEvalResult {
+    evaluate_with(engine, kind, &Backend(Ok(Value::Null))).await
+}
+
+async fn evaluate_with(
+    engine: &mut DecisionEngine,
+    kind: &str,
+    backend: &Backend,
+) -> DecisionEvalResult {
+    let alert = test_alert(kind, "");
     engine
         .evaluate_alert(EvaluateAlertContext {
             alert: &alert,
             incident_id: "incident",
             snapshot: None,
             maintenance: &MaintenanceConflictGuard::new(),
-            backend: &Backend,
+            backend,
             audit: &mut AuditLog::default(),
             cards: &mut Vec::new(),
             next_card_seq: &mut 1,
@@ -218,4 +230,142 @@ fn invalid_candidates_never_replace_the_active_catalog() {
         assert!(engine.reload_rules(input).is_err());
         assert_eq!(engine.rules(), &rules());
     }
+}
+
+#[tokio::test]
+async fn preflight_padding_preserves_metrics_and_rule_without_leaking_secrets() {
+    let mut engine = DecisionEngine::default();
+    let response = |label: &str| {
+        Backend(Ok(serde_json::json!({
+            "api_key": "sensitive-sentinel",
+            "credit_stalls": "invalid",
+            "offline_nodes": -1,
+            "label": label,
+            "nodes": [null, {"p99_latency_ms": 310, "mem_used_bytes": 3, "mem_budget_bytes": 4}],
+            "token": "sensitive-sentinel"
+        })))
+    };
+    let short = evaluate_with(&mut engine, "auth", &response("ok")).await;
+    assert_eq!(
+        short.prescription.rule_id,
+        "builtin-high-tail-latency-diagnostics"
+    );
+    let metrics = &short.prescription.features;
+    assert_eq!(
+        (metrics.p99_latency_ms, metrics.max_mem_pressure_pct),
+        (310, 75)
+    );
+    assert_eq!((metrics.offline_nodes, metrics.credit_stalls), (0, 0));
+    assert!(!short.evidence.as_ref().unwrap().truncated);
+    assert!(
+        !serde_json::to_string(&short)
+            .unwrap()
+            .contains("sensitive-sentinel")
+    );
+    for label in ["a".repeat(3000), "감자🥔".repeat(600)] {
+        let long = evaluate_with(&mut engine, "auth", &response(&label)).await;
+        assert_eq!(short.prescription.features, long.prescription.features);
+        assert_eq!(short.prescription.rule_id, long.prescription.rule_id);
+        assert!(!format!("{long:?}").contains("sensitive-sentinel"));
+        let bundle = long.evidence.unwrap();
+        assert!(bundle.truncated);
+        for item in bundle.items {
+            assert!(item.summary.len() <= crate::MAX_EVIDENCE_VALUE_BYTES);
+            assert!(item.summary.ends_with("...[truncated]"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn preflight_display_is_inert_even_when_it_contains_valid_json() {
+    let mut engine = DecisionEngine::default();
+    for response in [
+        Err("failed".to_owned()),
+        Ok(serde_json::json!({"p99_ms": "500", "nodes": {}})),
+    ] {
+        let result = evaluate_with(&mut engine, "auth", &Backend(response)).await;
+        assert_eq!(result.prescription.rule_id, "builtin-default-advisory");
+        let mut evidence = result.evidence.unwrap();
+        for item in &mut evidence.items {
+            item.summary = serde_json::json!({"offline_nodes": 9}).to_string();
+        }
+        let alert = test_alert("auth", "p99 25ms");
+        let features = ClusterFeatureVector::extract(&alert, Some(&evidence), None);
+        assert_eq!((features.offline_nodes, features.p99_latency_ms), (0, 25));
+    }
+}
+
+#[tokio::test]
+async fn preflight_exact_display_limit_and_explicit_zero_latency() {
+    let cap = crate::MAX_EVIDENCE_VALUE_BYTES;
+    let mut value = serde_json::json!({"label": "", "p99_ms": 0});
+    value["label"] = Value::String("x".repeat(cap - value.to_string().len()));
+    let evidence =
+        collect_preflight_evidence(PlaybookKind::AuthSpike, "n", &Backend(Ok(value))).await;
+    assert!(!evidence.truncated);
+    assert_eq!(evidence.items[0].summary.len(), cap);
+    let alert = test_alert("auth", "p99 25ms");
+    assert_eq!(
+        ClusterFeatureVector::extract(&alert, Some(&evidence), None).p99_latency_ms,
+        0
+    );
+}
+
+#[tokio::test]
+async fn preflight_oversized_placement_keeps_counts_but_cannot_target_failover() {
+    let response = serde_json::json!({
+        "replica_groups": [{
+            "group_id": "g", "sub_quorum_fail_closed": true,
+            "standby_replica_id": "s", "members": ["s", "m".repeat(crate::MAX_EVIDENCE_VALUE_BYTES)]
+        }],
+        "p99_ms": 125
+    });
+    let bundle =
+        collect_preflight_evidence(PlaybookKind::QuorumDegraded, "g", &Backend(Ok(response))).await;
+    let (features, placement) = ClusterFeatureVector::extract_with_placement(
+        &test_alert("quorum", ""),
+        Some(&bundle),
+        None,
+    );
+    assert_eq!(
+        (features.sub_quorum_groups, features.p99_latency_ms),
+        (1, 125)
+    );
+    assert_eq!(
+        (features.group_id, features.standby_replica_id),
+        (None, None)
+    );
+    assert!(placement.resolve(1, Some("g"), None).is_err());
+}
+
+#[tokio::test]
+async fn preflight_dossier_uses_scrubbed_fields_after_display_truncation() {
+    let backend = Backend(Ok(serde_json::json!({
+        "api_key": "sensitive-sentinel",
+        "label": "x".repeat(3000),
+        "term": 17,
+        "nodes": [{"node_id":"n", "lag_orders": 42}],
+        "events": [{"subject": "n", "summary": "observed"}],
+        "replica_groups": [{
+            "group_id": "g", "sub_quorum_fail_closed": true, "standby_replica_id": "s"
+        }]
+    })));
+    let mut engine = DecisionEngine::default();
+    let result = evaluate_with(&mut engine, "quorum", &backend).await;
+    assert!(result.evidence.as_ref().unwrap().truncated);
+    let dossier = result.prescription.dossier.as_ref().unwrap();
+    assert_eq!(dossier.cluster_summary.term, 17);
+    assert_eq!(dossier.target_metrics.repl_lag, 42);
+    assert_eq!(dossier.recent_events[1].summary, "observed");
+    assert!(dossier.verify_evidence_hash());
+    assert!(
+        !serde_json::to_string(&result)
+            .unwrap()
+            .contains("sensitive-sentinel")
+    );
+    assert!(
+        !serde_json::to_string(&result.prescription.features)
+            .unwrap()
+            .contains("label")
+    );
 }
