@@ -9,7 +9,9 @@ use crate::{
             SplitFenceState, decode_row_from_snapshot_with_limit, decode_slab_row_ptrs,
             release_slab_row_tx, row_is_expired, stored_row_logical_bytes,
         },
-        projection::{ItemTransition, apply_item_transition, load_split_state_tx},
+        projection::{
+            ItemTransition, SecondaryProjections, apply_item_transition, load_split_state_tx,
+        },
         split_codec::{
             MAX_SPLIT_SNAPSHOT_BYTES, SplitSnapshotRow, append_split_snapshot_raw_row,
             append_split_snapshot_row, begin_split_snapshot, decode_split_snapshot, row_pk_bounds,
@@ -346,14 +348,7 @@ impl TableEngine {
         let ptrs = decode_slab_row_ptrs(raw)?;
         let slab = Arc::clone(tx.slab_port_arc());
         let pin_guard = ScopedSlabPin::pin_batch(slab.as_ref(), &ptrs)?;
-        let needs_secondary = !schema.lsis.is_empty()
-            || (schema.is_platform_managed() && !schema.gsis.is_empty())
-            || schema.ttl.as_ref().is_some_and(|t| t.enabled)
-            || !schema.vector_indexes.is_empty()
-            || !schema.sparse_indexes.is_empty()
-            || !schema.payload_indexes.is_empty()
-            || !schema.multi_vector_indexes.is_empty();
-        if !needs_secondary {
+        if SecondaryProjections::for_schema(schema).is_empty() {
             let r_key = keys::row_key(schema.id, key)?;
             let old_raw = tx.get(&r_key)?;
             let old_bytes = old_raw
@@ -581,3 +576,6 @@ impl TableEngine {
             .unwrap_or_default())
     }
 }
+
+#[cfg(test)]
+mod projection_tests;

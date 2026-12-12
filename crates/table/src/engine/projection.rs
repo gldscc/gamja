@@ -95,6 +95,35 @@ pub struct ItemTransition<'a> {
     pub cdc: CdcEmission,
 }
 
+/// Synchronous projections only. User GSIs are maintained asynchronously via CDC.
+#[derive(Default, PartialEq)]
+pub(super) struct SecondaryProjections<'a> {
+    lsi: bool,
+    sync_gsi: bool,
+    ttl_attr: Option<&'a str>,
+    vector: bool,
+    hybrid: bool,
+}
+
+impl<'a> SecondaryProjections<'a> {
+    pub(super) fn for_schema(schema: &'a TableSchema) -> Self {
+        let ttl = schema.ttl.as_ref().filter(|ttl| ttl.enabled);
+        Self {
+            lsi: !schema.lsis.is_empty(),
+            sync_gsi: schema.is_platform_managed() && !schema.gsis.is_empty(),
+            ttl_attr: ttl.map(|ttl| ttl.attr_name.as_str()),
+            vector: !schema.vector_indexes.is_empty(),
+            hybrid: !schema.sparse_indexes.is_empty()
+                || !schema.payload_indexes.is_empty()
+                || !schema.multi_vector_indexes.is_empty(),
+        }
+    }
+
+    pub(super) fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Atomically applies an item transition (`old -> new`) across Primary row, LSIs, TTL,
 /// `vec_delta`, table counters, and demand-gated `/cdc/` outbox inside `tx`.
 pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'_>) -> Result<()> {
@@ -139,14 +168,23 @@ pub fn apply_item_transition(tx: &mut TableWriteTx, transition: ItemTransition<'
         0
     };
 
-    project_lsis(tx, schema, key, old_item, new_item)?;
+    let projections = SecondaryProjections::for_schema(schema);
+    if projections.lsi {
+        project_lsis(tx, schema, key, old_item, new_item)?;
+    }
     validate_gsi_key_types(schema, new_item)?;
-    if schema.is_platform_managed() {
+    if projections.sync_gsi {
         crate::engine::platform::project_gsis_sync(tx, schema, key, old_item, new_item)?;
     }
-    project_ttl(tx, schema, key, old_item, new_item)?;
-    project_vec_deltas(tx, schema, key, new_item)?;
-    crate::engine::hybrid::proj::project_hybrid_indexes_tx(tx, schema, key, new_item)?;
+    if let Some(attr) = projections.ttl_attr {
+        project_ttl(tx, table_id, attr, key, old_item, new_item)?;
+    }
+    if projections.vector {
+        project_vec_deltas(tx, schema, key, new_item)?;
+    }
+    if projections.hybrid {
+        crate::engine::hybrid::proj::project_hybrid_indexes_tx(tx, schema, key, new_item)?;
+    }
 
     if old_item.is_none() && new_item.is_none() {
         return Ok(());
@@ -340,28 +378,23 @@ fn gsi_key_attr_names<'a>(
 
 fn project_ttl(
     tx: &mut TableWriteTx,
-    schema: &TableSchema,
+    table_id: TableId,
+    attr: &str,
     key: &TableKey,
     old_item: Option<&Item>,
     new_item: Option<&Item>,
 ) -> Result<()> {
-    let Some(ttl) = &schema.ttl else {
-        return Ok(());
-    };
-    if !ttl.enabled {
-        return Ok(());
-    }
-    let old_ts = old_item.and_then(|item| parse_ttl_secs(item, &ttl.attr_name).ok().flatten());
+    let old_ts = old_item.and_then(|item| parse_ttl_secs(item, attr).ok().flatten());
     let new_ts = match new_item {
-        Some(item) => parse_ttl_secs(item, &ttl.attr_name)?,
+        Some(item) => parse_ttl_secs(item, attr)?,
         None => None,
     };
     if old_ts != new_ts {
         if let Some(ots) = old_ts {
-            tx.delete(&keys::ttl_key(schema.id, ots, key)?)?;
+            tx.delete(&keys::ttl_key(table_id, ots, key)?)?;
         }
         if let Some(nts) = new_ts {
-            tx.put(&keys::ttl_key(schema.id, nts, key)?, &[1])?;
+            tx.put(&keys::ttl_key(table_id, nts, key)?, &[1])?;
         }
     }
     Ok(())
