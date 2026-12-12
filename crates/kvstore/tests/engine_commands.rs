@@ -687,3 +687,34 @@ fn wrongtype_and_explicit_unsupported_boundaries() {
         );
     }
 }
+
+#[test]
+fn expiry_respects_signed_millisecond_deadline() {
+    let seconds = i64::MAX / 1_000;
+    let millis = seconds * 1_000;
+    let (engine, _, clock) = make_engine((i64::MAX % 1_000) as u64, None);
+    let mut sess = SessionState::new(1, "ns", "cl", false);
+    let mut run = |args: &[&str]| exec(&engine, &mut sess, args);
+
+    for (opt, cmd, limit) in [("EX", "EXPIRE", seconds), ("PX", "PEXPIRE", millis)] {
+        let valid = limit.to_string();
+        let invalid = (limit + 1).to_string();
+        assert_eq!(run(&["SET", "k", "v", opt, &valid]), RespValue::ok());
+        assert_eq!(run(&["PTTL", "k"]), RespValue::integer(millis));
+        assert_eq!(run(&["SET", "k", "v", "PX", "1"]), RespValue::ok());
+        assert_eq!(run(&[cmd, "k", &valid]), RespValue::integer(1));
+        assert_eq!(run(&["TTL", "k"]), RespValue::integer(seconds));
+        assert_eq!(
+            run(&["SET", "k", "other", opt, &invalid]),
+            RespValue::error("ERR invalid expire time in 'set' command")
+        );
+        assert_eq!(
+            run(&[cmd, "k", &invalid]),
+            RespValue::error("ERR invalid expire time")
+        );
+        assert_eq!(run(&["GET", "k"]), RespValue::BulkString("v".into()));
+        assert_eq!(run(&["PTTL", "k"]), RespValue::integer(millis));
+    }
+    clock.set_ms(0);
+    assert_eq!(run(&["PTTL", "k"]), RespValue::integer(i64::MAX));
+}
