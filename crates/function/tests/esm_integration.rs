@@ -52,6 +52,8 @@ mod esm_tables;
 
 #[path = "esm_integration/schedule.rs"]
 mod schedule;
+#[path = "esm_integration/table_stream.rs"]
+mod table_stream;
 
 const REGION: &str = "us-east-1";
 const NS: &str = "acme";

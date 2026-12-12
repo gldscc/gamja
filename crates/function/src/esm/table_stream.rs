@@ -1,0 +1,360 @@
+//! DynamoDB Streams pull adapter. Iterators never cross a polling cycle.
+mod settlement;
+use super::{
+    EsmSupervisorConfig, EventSource, EventSourceMappingRecord, EventSourcePoller, PollOutcome,
+    SqsPollerRuntime,
+    pull::{json_call, mapping_target},
+    record::{ESM_RESULT_FUNCTION_NOT_FOUND, ESM_RESULT_OK, TableStream},
+};
+use crate::{
+    FunctionError, FunctionResult, FunctionService,
+    ports::{CodeBundleStore, InternalService},
+    store::{Checkpoint, PlatformFunctionMetadataStore},
+};
+use async_trait::async_trait;
+use auth::TemporaryCredentials;
+use http::HeaderValue;
+use serde_json::{Value, json};
+use std::{sync::Arc, time::Duration};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+type Service<C, R> = FunctionService<PlatformFunctionMetadataStore, C, R>;
+
+pub struct TableStreamPoller<C, R> {
+    service: Arc<Service<C, R>>,
+    config: EsmSupervisorConfig,
+}
+
+impl<C, R> TableStreamPoller<C, R> {
+    pub fn new(service: Arc<Service<C, R>>, config: EsmSupervisorConfig) -> Self {
+        Self { service, config }
+    }
+}
+
+struct Cycle<C, R> {
+    service: Arc<Service<C, R>>,
+    config: EsmSupervisorConfig,
+    mapping: EventSourceMappingRecord,
+    stream: TableStream,
+    arn: String,
+    role: String,
+    cancel: CancellationToken,
+}
+
+fn invalid() -> FunctionError {
+    FunctionError::Service("Invalid DynamoDB Streams response".into())
+}
+
+fn sequence(record: &Value) -> FunctionResult<u64> {
+    record["dynamodb"]["SequenceNumber"]
+        .as_str()
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(invalid)
+}
+
+#[async_trait]
+impl<C: CodeBundleStore, R: SqsPollerRuntime> EventSourcePoller for TableStreamPoller<C, R> {
+    fn supports(&self, arn: &str) -> bool {
+        contracts::authz::parse_arn(arn)
+            .is_ok_and(|a| a.canonical_service() == "table" && a.resource.contains("/stream/"))
+    }
+    async fn poll_once(
+        &self,
+        mapping: &EventSourceMappingRecord,
+        cancel: &CancellationToken,
+    ) -> PollOutcome {
+        let result = tokio::select! {
+            biased;
+            ()=cancel.cancelled()=>return PollOutcome::Idle,
+            result=self.poll(mapping,cancel)=>result,
+        };
+        match result {
+            Ok(true) => PollOutcome::Processed {
+                processing_result: ESM_RESULT_OK.into(),
+            },
+            Ok(false) => {
+                tokio::select! {()=cancel.cancelled()=>{},()=tokio::time::sleep(Duration::from_millis(250))=>{}}
+                PollOutcome::Idle
+            }
+            Err(FunctionError::ResourceNotFound(_)) => PollOutcome::Error {
+                processing_result: ESM_RESULT_FUNCTION_NOT_FOUND.into(),
+            },
+            Err(e) => PollOutcome::Error {
+                processing_result: format!("PROBLEM: {}", e.detail()),
+            },
+        }
+    }
+}
+
+impl<C: CodeBundleStore, R: SqsPollerRuntime> TableStreamPoller<C, R> {
+    async fn poll(
+        &self,
+        m: &EventSourceMappingRecord,
+        cancel: &CancellationToken,
+    ) -> FunctionResult<bool> {
+        let mapping = self
+            .service
+            .metadata()
+            .leased_stream(m, &self.config.owner_id)
+            .await?;
+        let EventSource::TableStream(stream) = mapping.source.clone() else {
+            return Err(invalid());
+        };
+        let snapshot = self
+            .service
+            .resolve_esm_snapshot(&mapping.namespace, &mapping_target(&mapping)?)
+            .await?;
+        let cycle = Arc::new(Cycle {
+            service: self.service.clone(),
+            config: self.config.clone(),
+            arn: mapping.parsed_arns()?.0.to_aws_arn(),
+            mapping,
+            stream,
+            role: snapshot.settings.role_arn,
+            cancel: cancel.clone(),
+        });
+        cycle.run().await
+    }
+}
+
+impl<C: CodeBundleStore, R: SqsPollerRuntime> Cycle<C, R> {
+    async fn creds(&self) -> FunctionResult<Arc<TemporaryCredentials>> {
+        self.service
+            .runtime()
+            .assume_execution_credentials(
+                &self.mapping.namespace,
+                &self.mapping.function_name,
+                &self.role,
+                30,
+            )
+            .await
+    }
+
+    async fn call(&self, op: &str, body: Value) -> FunctionResult<Option<Value>> {
+        let target = HeaderValue::from_str(&format!("DynamoDBStreams_20120810.{op}"))
+            .map_err(|_| invalid())?;
+        let response = json_call(
+            self.service.runtime().internal_bridge().as_ref(),
+            InternalService::Table,
+            target,
+            body.to_string().into(),
+            &self.creds().await?,
+            Duration::from_secs(10),
+            &self.cancel,
+        )
+        .await?;
+        if response.status.is_success() {
+            return serde_json::from_slice(&response.body)
+                .map(Some)
+                .map_err(|_| invalid());
+        }
+        let error = serde_json::from_slice::<Value>(&response.body).unwrap_or_default();
+        if error["__type"].as_str().and_then(|s| s.rsplit('#').next())
+            == Some("TrimmedDataAccessException")
+        {
+            return Ok(None);
+        }
+        Err(FunctionError::Service(format!(
+            "Execution role DynamoDB {op} failed on {} (HTTP {})",
+            self.arn, response.status
+        )))
+    }
+
+    async fn iterator(
+        &self,
+        shard: &str,
+        kind: &str,
+        seq: Option<u64>,
+    ) -> FunctionResult<Option<(String, u64)>> {
+        let mut req = json!({"StreamArn":self.arn,"ShardId":shard,"ShardIteratorType":kind});
+        if let Some(n) = seq {
+            req["SequenceNumber"] = json!(n.to_string());
+        }
+        let Some(it) = self.call("GetShardIterator", req).await? else {
+            return Ok(None);
+        };
+        let token = it["ShardIterator"].as_str().ok_or_else(invalid)?;
+        let n = it["SequenceNumber"]
+            .as_str()
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(invalid)?;
+        if seq.is_some_and(|expected| expected != n) {
+            return Err(invalid());
+        }
+        Ok(Some((token.to_owned(), n)))
+    }
+
+    async fn run(self: Arc<Self>) -> FunctionResult<bool> {
+        let arn = self.mapping.parsed_arns()?.0;
+        let table = arn.resource.split('/').nth(1).ok_or_else(invalid)?;
+        self.call("ListStreams", json!({"TableName":table,"Limit":1}))
+            .await?
+            .ok_or_else(invalid)?;
+        let mut marker = None;
+        let mut processed = false;
+        let mut failure = None;
+        let mut tasks = tokio::task::JoinSet::new();
+        loop {
+            let mut req = json!({"StreamArn":self.arn});
+            if let Some(id) = &marker {
+                req["ExclusiveStartShardId"] = json!(id);
+            }
+            let page = self
+                .call("DescribeStream", req)
+                .await?
+                .ok_or_else(invalid)?;
+            let desc = &page["StreamDescription"];
+            for shard in desc["Shards"].as_array().ok_or_else(invalid)? {
+                let id = shard["ShardId"].as_str().ok_or_else(invalid)?.to_owned();
+                if self.stream.drained_shards.contains(&id) {
+                    continue;
+                }
+                if !self.stream.positions_initialized {
+                    if self
+                        .service
+                        .metadata()
+                        .checkpoint(&self.mapping, &id)
+                        .await?
+                        .is_none()
+                    {
+                        let (_, next) = self
+                            .iterator(&id, "LATEST", None)
+                            .await?
+                            .ok_or_else(invalid)?;
+                        self.service
+                            .metadata()
+                            .commit_position(
+                                &self.mapping,
+                                &self.config.owner_id,
+                                &id,
+                                None,
+                                Some(next),
+                            )
+                            .await?;
+                    }
+                    continue;
+                }
+                let cycle = self.clone();
+                tasks.spawn(async move { cycle.read(&id).await });
+                if tasks.len() >= self.config.node_max_concurrency.clamp(1, 16) {
+                    collect(&mut tasks, &mut processed, &mut failure).await?;
+                }
+            }
+            let Some(next) = desc.get("LastEvaluatedShardId") else {
+                break;
+            };
+            let next = next.as_str().ok_or_else(invalid)?.to_owned();
+            if marker.as_ref().is_some_and(|prev| prev >= &next) {
+                return Err(invalid());
+            }
+            marker = Some(next);
+        }
+        if !self.stream.positions_initialized {
+            self.service
+                .metadata()
+                .initialize_positions(&self.mapping, &self.config.owner_id)
+                .await?;
+        }
+        while !tasks.is_empty() {
+            collect(&mut tasks, &mut processed, &mut failure).await?;
+        }
+        failure.map_or(Ok(processed), Err)
+    }
+
+    async fn read(&self, shard: &str) -> FunctionResult<bool> {
+        let store = self.service.metadata();
+        let mut checkpoint = store.checkpoint(&self.mapping, shard).await?;
+        let next = checkpoint.as_ref().map(|cp| cp.next);
+        let kind = if next.is_some() {
+            "AT_SEQUENCE_NUMBER"
+        } else {
+            "TRIM_HORIZON"
+        };
+        let Some((mut token, first)) = self.iterator(shard, kind, next).await? else {
+            return self
+                .trim(shard, checkpoint.as_ref(), next.ok_or_else(invalid)?)
+                .await;
+        };
+        let mut batch = Vec::new();
+        let mut bytes = br#"{"Records":[]}"#.len();
+        let mut deadline = None;
+        let closed = loop {
+            let request =
+                json!({"ShardIterator":token,"Limit":self.mapping.batch_size as usize-batch.len()});
+            let Some(mut page) = self.call("GetRecords", request).await? else {
+                return self.trim(shard, checkpoint.as_ref(), first).await;
+            };
+            let mut full = false;
+            for mut record in page["Records"]
+                .as_array_mut()
+                .ok_or_else(invalid)?
+                .drain(..)
+            {
+                if !record.is_object()
+                    || sequence(&record)?
+                        != first.checked_add(batch.len() as u64).ok_or_else(invalid)?
+                {
+                    return Err(invalid());
+                }
+                record["eventSourceARN"] = json!(self.arn);
+                bytes += record.to_string().len() + usize::from(!batch.is_empty());
+                if !batch.is_empty() && bytes > self.service.policy().max_payload_bytes {
+                    full = true;
+                    break;
+                }
+                batch.push(record);
+            }
+            if full {
+                break false;
+            }
+            let Some(value) = page.get("NextShardIterator") else {
+                break true;
+            };
+            token = value.as_str().ok_or_else(invalid)?.to_owned();
+            if batch.is_empty() || batch.len() >= self.mapping.batch_size as usize {
+                break false;
+            }
+            let end = *deadline.get_or_insert_with(|| {
+                Instant::now()
+                    + Duration::from_secs(self.mapping.maximum_batching_window_in_seconds.into())
+            });
+            if Instant::now() >= end {
+                break false;
+            }
+            tokio::time::sleep_until(end.min(Instant::now() + Duration::from_millis(250))).await;
+        };
+        if !batch.is_empty() && !self.settle(shard, &batch, &mut checkpoint).await? {
+            return Ok(true);
+        }
+        if closed {
+            store
+                .commit_position(
+                    &self.mapping,
+                    &self.config.owner_id,
+                    shard,
+                    checkpoint.as_ref(),
+                    None,
+                )
+                .await?;
+        }
+        Ok(!batch.is_empty())
+    }
+}
+
+async fn collect(
+    tasks: &mut tokio::task::JoinSet<FunctionResult<bool>>,
+    processed: &mut bool,
+    failure: &mut Option<FunctionError>,
+) -> FunctionResult<()> {
+    match tasks
+        .join_next()
+        .await
+        .ok_or_else(invalid)?
+        .map_err(|e| FunctionError::Service(e.to_string()))?
+    {
+        Ok(did_work) => *processed |= did_work,
+        Err(e) => *failure = Some(e),
+    }
+    Ok(())
+}
