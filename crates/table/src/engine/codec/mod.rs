@@ -1,5 +1,6 @@
 //! Compact deterministic binary encodings for table rows, LSI entries, and `SlabPort` extents.
 
+pub(crate) mod cold_manifest;
 mod meta;
 #[cfg(test)]
 mod row_frame_tests;
@@ -419,7 +420,11 @@ pub fn decode_row_from_write_tx_with_limit(
     decode_row_with(raw, tx.slab_port(), max_item_bytes)
 }
 
-fn decode_row_with(raw: &[u8], slab: &dyn SlabPort, max_item_bytes: usize) -> Result<Item> {
+pub(super) fn decode_row_with(
+    raw: &[u8],
+    slab: &dyn SlabPort,
+    max_item_bytes: usize,
+) -> Result<Item> {
     let (&tag, body) = raw
         .split_first()
         .ok_or_else(|| Error::corruption("empty stored row value"))?;

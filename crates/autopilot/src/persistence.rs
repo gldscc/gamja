@@ -15,6 +15,7 @@ use contracts::table::{
     },
 };
 use model::{Error, Result, time::now_ms};
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
@@ -68,6 +69,19 @@ pub trait AutopilotDurabilityPort: Send + Sync {
     fn verify_replica_fence(&self) -> std::result::Result<(), String>;
 }
 
+/// Process-local audit mirror progress, independent of snapshot durability.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AuditMirrorDiagnostics {
+    /// Highest sequence acknowledged by the mirror in this store instance.
+    pub last_confirmed: u64,
+    /// Retained entries awaiting confirmation.
+    pub lag: u64,
+    /// Latest inclusive range lost from the retry window after tracking began.
+    pub last_evicted: Option<(u64, u64)>,
+    /// Highest sequence seen in a committed snapshot.
+    pub head: u64,
+}
+
 /// Distributed `_gamja.autopilot.{leases,state,audit}` store with conditional `ConditionExpression`
 /// CAS fencing for active-passive multi-node Autopilot replicas.
 pub struct PlatformTableAutopilotStore {
@@ -78,7 +92,7 @@ pub struct PlatformTableAutopilotStore {
     holder_id: String,
     lease_ttl_ms: u64,
     held_epoch: AtomicU64,
-    last_synced_audit_seq: AtomicU64,
+    audit_mirror: Mutex<AuditMirrorDiagnostics>,
 }
 
 impl PlatformTableAutopilotStore {
@@ -126,7 +140,7 @@ impl PlatformTableAutopilotStore {
             holder_id: holder,
             lease_ttl_ms,
             held_epoch: AtomicU64::new(0),
-            last_synced_audit_seq: AtomicU64::new(0),
+            audit_mirror: Mutex::default(),
         })
     }
 
@@ -401,15 +415,35 @@ impl PlatformTableAutopilotStore {
             .map_err(|e| format!("failed to persist autopilot outbox cursor: {e}"))
     }
 
+    pub fn audit_mirror_diagnostics(&self) -> AuditMirrorDiagnostics {
+        *self.audit_mirror.lock()
+    }
+
     fn sync_audit_entries(&self, entries: &[AuditEntry]) {
-        let prev = self.last_synced_audit_seq.load(Ordering::Acquire);
-        let mut max_seq = prev;
+        let (Some(first), Some(last)) = (entries.first(), entries.last()) else {
+            return;
+        };
+        // Serialize retries per store so an older save cannot regress progress.
+        let mut mirror = self.audit_mirror.lock();
+        let mut through = mirror.head - mirror.lag;
+        let anchor = first.seq.saturating_sub(1);
+        if anchor > through {
+            // A newly opened store cannot infer prior replicas' mirror history.
+            if mirror.head != 0 {
+                mirror.last_evicted = Some((through + 1, anchor));
+            }
+            through = anchor;
+        }
+        mirror.head = mirror.head.max(last.seq);
         for entry in entries {
-            if entry.seq <= prev {
+            if entry.seq <= through {
                 continue;
             }
+            if entry.seq != through + 1 {
+                break;
+            }
             let Ok(payload) = serde_json::to_vec(entry) else {
-                continue;
+                break;
             };
             let item = BTreeMap::from([
                 (
@@ -426,17 +460,23 @@ impl PlatformTableAutopilotStore {
                     AttributeValue::N(entry.timestamp_ms.to_string()),
                 ),
             ]);
-            let _ = self.client.tables().put_item(&PutItemReq {
-                table_id: self.audit_table,
-                item,
-                condition: None,
-                return_values: ReturnValues::None,
-            });
-            max_seq = max_seq.max(entry.seq);
+            if self
+                .client
+                .tables()
+                .put_item(&PutItemReq {
+                    table_id: self.audit_table,
+                    item,
+                    condition: None,
+                    return_values: ReturnValues::None,
+                })
+                .is_err()
+            {
+                break;
+            }
+            through = entry.seq;
+            mirror.last_confirmed = through;
         }
-        if max_seq > prev {
-            self.last_synced_audit_seq.store(max_seq, Ordering::Release);
-        }
+        mirror.lag = mirror.head - through;
     }
 }
 
@@ -579,23 +619,25 @@ mod tests {
         },
     };
     use std::sync::{
-        Arc, Mutex as StdMutex,
+        Arc,
         atomic::{AtomicUsize, Ordering as AtomicOrdering},
     };
 
     #[derive(Default)]
     struct MockCasPlatformTable {
-        tables: StdMutex<BTreeMap<String, TableId>>,
+        tables: Mutex<BTreeMap<String, TableId>>,
         next_id: AtomicU64,
-        items: StdMutex<BTreeMap<(TableId, String), Item>>,
+        fail_audit_once: AtomicU64,
+        items: Mutex<BTreeMap<(TableId, String), Item>>,
     }
 
     impl MockCasPlatformTable {
         fn new() -> Arc<Self> {
             Arc::new(Self {
-                tables: StdMutex::new(BTreeMap::new()),
+                tables: Mutex::new(BTreeMap::new()),
                 next_id: AtomicU64::new(1),
-                items: StdMutex::new(BTreeMap::new()),
+                items: Mutex::new(BTreeMap::new()),
+                fail_audit_once: AtomicU64::default(),
             })
         }
 
@@ -654,7 +696,7 @@ mod tests {
             &self,
             req: &EnsurePlatformTablesRequest,
         ) -> Result<EnsurePlatformTablesReply> {
-            let mut guard = self.tables.lock().unwrap();
+            let mut guard = self.tables.lock();
             let mut out = Vec::with_capacity(req.tables.len());
             for spec in &req.tables {
                 let (id, created) = if let Some(&id) = guard.get(&spec.name) {
@@ -677,7 +719,15 @@ mod tests {
 
     impl TablePort for MockCasPlatformTable {
         fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
-            let mut guard = self.items.lock().unwrap();
+            if let Ok(seq) = parse_u64_attr(&req.item, AUDIT_SK_ATTR)
+                && self
+                    .fail_audit_once
+                    .compare_exchange(seq, 0, Ordering::Relaxed, Ordering::Relaxed)
+                    .is_ok()
+            {
+                return Err(Error::backend_message("transient audit failure"));
+            }
+            let mut guard = self.items.lock();
             let k = (req.table_id, Self::item_key_str(&req.item));
             if let Some(cond) = &req.condition
                 && !Self::eval_condition(cond, guard.get(&k))
@@ -692,7 +742,7 @@ mod tests {
                 KeyScalar::String(s) => s.clone(),
                 _ => String::new(),
             };
-            let item = self.items.lock().unwrap().get(&(req.table_id, pk)).cloned();
+            let item = self.items.lock().get(&(req.table_id, pk)).cloned();
             Ok(GetItemResp { item })
         }
         fn update_item(&self, _: &UpdateItemReq) -> Result<UpdateItemResp> {
@@ -725,6 +775,89 @@ mod tests {
         fn table_metrics(&self, _: TableId) -> Result<TableMetricsSnapshot> {
             Err(Error::NotFound)
         }
+    }
+
+    fn audit_state(start: u64, end: u64) -> PersistedEngineState {
+        let mut log = crate::audit::AuditLog::with_max_entries((end - start + 1) as usize);
+        for seq in 1..=end {
+            log.append(seq, "actor", crate::ActionTier::Tier0ReadOnly, "op", "ok");
+        }
+        PersistedEngineState {
+            audit_entries: log.entries().iter().cloned().collect(),
+            audit_checkpoint: log.checkpoint(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn audit_mirror_retries_from_first_failed_put_without_failing_snapshot() {
+        let mock = MockCasPlatformTable::new();
+        let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
+        let state = audit_state(1, 3);
+        let mirrored = |seq| {
+            mock.items
+                .lock()
+                .contains_key(&(store.audit_table, format!("{DEFAULT_AUDIT_STREAM}#{seq}")))
+        };
+        mock.fail_audit_once.store(2, Ordering::Relaxed);
+        store.save_engine_state(&state).unwrap();
+        assert_eq!(store.load_engine_state().unwrap(), Some(state.clone()));
+        assert!(mirrored(1) && !mirrored(2) && !mirrored(3));
+        assert_eq!(
+            store.audit_mirror_diagnostics(),
+            AuditMirrorDiagnostics {
+                head: 3,
+                last_confirmed: 1,
+                lag: 2,
+                last_evicted: None,
+            }
+        );
+
+        mock.fail_audit_once.store(1, Ordering::Relaxed);
+        store.save_engine_state(&state).unwrap();
+        assert!((1..=3).all(mirrored));
+        assert_eq!(mock.fail_audit_once.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            store.audit_mirror_diagnostics(),
+            AuditMirrorDiagnostics {
+                head: 3,
+                last_confirmed: 3,
+                lag: 0,
+                last_evicted: None,
+            }
+        );
+    }
+
+    #[test]
+    fn audit_mirror_reports_eviction_even_if_first_retained_put_fails() {
+        let mock = MockCasPlatformTable::new();
+        let store = PlatformTableAutopilotStore::open(mock.client(), "ap", 1000).unwrap();
+        mock.fail_audit_once.store(1, Ordering::Relaxed);
+        store.save_engine_state(&audit_state(1, 3)).unwrap();
+        let state = audit_state(3, 5);
+        mock.fail_audit_once.store(3, Ordering::Relaxed);
+        store.save_engine_state(&state).unwrap();
+        assert_eq!(
+            store.audit_mirror_diagnostics(),
+            AuditMirrorDiagnostics {
+                head: 5,
+                last_confirmed: 0,
+                lag: 3,
+                last_evicted: Some((1, 2)),
+            }
+        );
+        store.save_engine_state(&state).unwrap();
+        store.sync_audit_entries(&[]);
+        store.save_engine_state(&audit_state(4, 6)).unwrap();
+        assert_eq!(
+            store.audit_mirror_diagnostics(),
+            AuditMirrorDiagnostics {
+                head: 6,
+                last_confirmed: 6,
+                lag: 0,
+                last_evicted: Some((1, 2)),
+            }
+        );
     }
 
     #[test]
@@ -764,8 +897,8 @@ mod tests {
     struct MidRpcInspectBackend {
         store: Arc<PlatformTableAutopilotStore>,
         calls: AtomicUsize,
-        captured_status_mid_rpc: StdMutex<Option<ApprovalCardStatus>>,
-        captured_rx_mid_rpc: StdMutex<Option<PrescriptionStatus>>,
+        captured_status_mid_rpc: Mutex<Option<ApprovalCardStatus>>,
+        captured_rx_mid_rpc: Mutex<Option<PrescriptionStatus>>,
     }
 
     impl ClusterBackend for MidRpcInspectBackend {
@@ -792,9 +925,8 @@ mod tests {
             Box::pin(async move {
                 self.calls.fetch_add(1, AtomicOrdering::AcqRel);
                 let persisted = self.store.load_engine_state().unwrap().unwrap();
-                *self.captured_status_mid_rpc.lock().unwrap() =
-                    persisted.cards.first().map(|c| c.status);
-                *self.captured_rx_mid_rpc.lock().unwrap() =
+                *self.captured_status_mid_rpc.lock() = persisted.cards.first().map(|c| c.status);
+                *self.captured_rx_mid_rpc.lock() =
                     persisted.prescriptions.first().map(|p| p.status);
                 Err("simulated crash / connection drop mid-RPC".to_owned())
             })
@@ -813,8 +945,8 @@ mod tests {
         let backend = Arc::new(MidRpcInspectBackend {
             store: Arc::clone(&store1),
             calls: AtomicUsize::new(0),
-            captured_status_mid_rpc: StdMutex::new(None),
-            captured_rx_mid_rpc: StdMutex::new(None),
+            captured_status_mid_rpc: Mutex::new(None),
+            captured_rx_mid_rpc: Mutex::new(None),
         });
         let mut eng = AutopilotEngine::with_durability(
             AutopilotConfig::default(),
@@ -846,11 +978,11 @@ mod tests {
         assert!(err.to_string().contains("simulated crash"));
         assert_eq!(backend.calls.load(AtomicOrdering::Acquire), 1);
         assert_eq!(
-            *backend.captured_status_mid_rpc.lock().unwrap(),
+            *backend.captured_status_mid_rpc.lock(),
             Some(ApprovalCardStatus::InFlight)
         );
         assert_eq!(
-            *backend.captured_rx_mid_rpc.lock().unwrap(),
+            *backend.captured_rx_mid_rpc.lock(),
             Some(PrescriptionStatus::InFlight)
         );
         drop(eng);

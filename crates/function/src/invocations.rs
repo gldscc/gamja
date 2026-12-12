@@ -1,6 +1,9 @@
 //! Durable invocation record store trait and bounded non-blocking async writer.
 #![forbid(unsafe_code)]
 
+use crate::history::{
+    GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
+};
 use std::{
     collections::{HashMap, VecDeque},
     future::Future,
@@ -58,13 +61,16 @@ impl PendingInvocationWrite {
 pub trait InvocationRecordStore: Send + Sync + 'static {
     async fn put_invocation_record(&self, record: InvocationRecord) -> FunctionResult<()>;
 
-    async fn list_invocation_records(
+    async fn list_invocations(
         &self,
         namespace: &str,
-        function_name: &str,
-        limit: usize,
-    ) -> FunctionResult<Vec<InvocationRecord>>;
-
+        request: ListInvocationsRequest,
+    ) -> FunctionResult<ListInvocationsResponse>;
+    async fn get_invocation(
+        &self,
+        namespace: &str,
+        request: GetInvocationRequest,
+    ) -> FunctionResult<InvocationSummary>;
     /// Begin persisting one invocation record and return an owned `'static` future so the
     /// caller does not hold an `Arc<dyn InvocationRecordStore>` across `.await`.
     /// Durable implementations register blocking ownership synchronously here and provide a

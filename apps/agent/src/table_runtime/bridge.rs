@@ -72,6 +72,15 @@ impl KvDurabilityPort for PoolDurabilityBridge {
         Ok(true)
     }
 
+    fn commit_kv_ops_with_generation(
+        &self,
+        scope_id: u64,
+        encoded_ops: &[u8],
+    ) -> Result<Option<u64>> {
+        self.runtime
+            .commit_kv_ops_with_generation(scope_id, encoded_ops)
+    }
+
     fn commit_conditional_kv_ops(
         &self,
         scope_id: u64,

@@ -2,6 +2,7 @@
 """Unit tests for the shared CI scope in scripts/ci/affected.py."""
 from __future__ import annotations
 
+import json
 import os
 import pathlib
 import re
@@ -10,22 +11,31 @@ import sys
 import tempfile
 from typing import NamedTuple
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import affected  # noqa: E402
+import pipeline  # noqa: E402
 
 ROOT = "/ws"
-# core <- mid <- leaf (including a dev edge); MSA packages have independent spawn edges.
+# contracts <- core <- mid <- leaf and contracts <- id-vault <- gamja-id; MSA packages have
+# independent spawn edges. This lets deploy/smoke runtime_tests prove no reverse closure.
 GRAPH = {
-    "core": ("crates/core", []),
+    "contracts": ("crates/contracts", []),
+    "core": ("crates/core", ["contracts"]),
     "mid": ("crates/mid", ["core", "serde"]),
     "leaf": ("apps/leaf", ["mid"]),
     "gamja-console": ("apps/console", ["dashboard"]),
-    "gamja-agent": ("apps/agent", []),
+    "gamja-agent": ("apps/agent", ["contracts"]),
+    "gamja-csi": ("apps/csi", []),
+    "gamja-gw-sqs": ("apps/gw-sqs", ["sqs"]),
+    "gamja-id": ("apps/id-vault", ["id-vault"]),
     "gamja": ("apps/cli", []),
     "bench": ("apps/bench", []),
     "dashboard": ("crates/dashboard", []),
+    "id-vault": ("crates/id-vault", ["contracts"]),
     "tool": ("crates/tool", []),
+    "sqs": ("crates/sqs", []),
 }
 
 
@@ -34,6 +44,8 @@ def _metadata() -> dict:
         {
             "id": f"{name} 0.1.0",
             "name": name,
+            "version": "0.1.0",
+            "source": None,
             "manifest_path": f"{ROOT}/{path}/Cargo.toml",
             "dependencies": [{"name": dep, "kind": "dev"} for dep in deps],
         }
@@ -65,7 +77,7 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["test_packages"], ["gamja", "gamja-agent"])
         self.assertIn("clippy_scope=-p gamja-agent", affected.format_ci_scope(scope))
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
-        self.assertEqual(scope["build_packages"], ["gamja", "gamja-agent", "gamja-console"])
+        self.assertEqual(scope["build_packages"], ["gamja", "gamja-agent", "gamja-console", "gamja-id"])
         self.assertIn("metrics=true", affected.format_ci_scope(scope))
         # A bench change runs the metrics unit, but does not invent a Rust/E2E edge.
         metrics = self.scope("apps/bench/src/main.rs")
@@ -83,35 +95,176 @@ class CiScopeTest(unittest.TestCase):
         self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
 
     def test_workspace_wide_inputs_select_the_full_workspace(self) -> None:
-        for path in (*affected.WORKSPACE_TRIGGER_FILES, "deploy/helm/values.yaml", "deploy/docker/compose.yaml"):
+        for path in (*affected.WORKSPACE_TRIGGER_FILES, ".cargo/config-extra", "rust-toolchain.extra"):
             scope = self.scope("apps/leaf/src/main.rs", path)
             self.assertTrue(scope["full"], path)
             self.assertEqual(scope["packages"], sorted(GRAPH), path)
             self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], path)
             self.assertIn("clippy_scope=--workspace", affected.format_ci_scope(scope))
-        self.assertTrue(affected.ci_scope([], _metadata(), full=True)["full"])
+        main = affected.ci_scope([], _metadata(), full=True)
+        self.assertEqual(main["packages"], sorted(GRAPH))
+        self.assertEqual(main["build_packages"], sorted(GRAPH))
+        self.assertEqual(main["clippy_packages"], sorted(GRAPH))
+        self.assertEqual(main["fixed_units"], ["deploy", "metrics"])
+        for gate in ("full", "lint", "console", "web", "smoke"):
+            self.assertTrue(main[gate], gate)
         self.assertEqual(self.scope("crates/tool/Cargo.toml")["packages"], ["tool"])
 
     def test_fixed_unit_own_inputs_select_only_their_consumers(self) -> None:
-        for paths in affected.FIXED_UNIT_INPUTS.values():
-            for path in paths:
-                scope = self.scope(path)
-                self.assertFalse(scope["full"], path)
-                self.assertEqual(scope["packages"], [])
-                self.assertEqual(scope["test_packages"], [])
-                self.assertEqual(scope["build_packages"], [])
-                self.assertEqual(scope["fixed_units"], sorted(
-                    owner for owner, inputs in affected.FIXED_UNIT_INPUTS.items() if path in inputs
-                ))
-                self.assertEqual(scope["deploy_binaries"], [])
-                self.assertEqual(scope["metrics_binaries"], [])
-                self.assertFalse(scope["metrics_hotpath"])
-                self.assertIn("build=true", affected.format_ci_scope(scope))
+        for path, expected, expected_pkgs in (
+            ("scripts/ci/deploy.py", ["deploy", "metrics"], ["contracts"]),
+            ("scripts/ci/deploy_edge.py", ["deploy"], ["contracts"]),
+            ("scripts/ci/metrics.py", ["metrics"], []),
+            ("scripts/ci/test_metrics.py", ["metrics"], []),
+        ):
+            scope = self.scope(path)
+            self.assertFalse(scope["full"], path)
+            self.assertEqual(scope["packages"], expected_pkgs, path)
+            self.assertEqual(scope["test_packages"], expected_pkgs, path)
+            self.assertEqual(scope["fixed_units"], expected, path)
+            binaries = affected.REQUIRED_BINARIES if "deploy" in expected else ()
+            owners = {affected.BINARY_PACKAGES[b] for b in binaries}
+            self.assertEqual(scope["build_packages"], sorted(set(expected_pkgs) | (owners & GRAPH.keys())), path)
+            self.assertEqual(scope["deploy_binaries"], sorted(binaries), path)
+            self.assertEqual(scope["metrics_binaries"], [], path)
+            self.assertFalse(scope["metrics_hotpath"], path)
+            outputs = affected.format_ci_scope(scope)
+            self.assertIn("active=true", outputs, path)
+            self.assertIn("build=true", outputs, path)
 
     def test_unknown_path_selects_full_scope(self) -> None:
         self.assertTrue(self.scope("mystery/new_input.json")["full"])
         # Deleted or moved crates no longer in metadata must fail safe.
         self.assertTrue(self.scope("crates/removed/src/lib.rs")["full"])
+
+    def test_deploy_inputs_preserve_contract_checks_without_reverse_closure(self) -> None:
+        cases = [
+            ("deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("deploy/helm/charts/agent/values.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("deploy/docker/compose.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("scripts/ci/deploy.py", ["contracts"], ["deploy", "metrics"]),
+            ("scripts/ci/seccomp_profile.py", [], ["deploy"]),
+        ]
+        for path, expected_pkgs, expected_units in cases:
+            scope = self.scope(path)
+            self.assertFalse(scope["full"], path)
+            self.assertEqual(scope["packages"], expected_pkgs, path)
+            self.assertEqual(scope["clippy_packages"], [], path)
+            self.assertEqual(scope["fixed_units"], expected_units, path)
+            self.assertEqual(scope["test_packages"], expected_pkgs, path)
+            owners = set(affected.BINARY_PACKAGES.values()) & GRAPH.keys()
+            self.assertEqual(scope["build_packages"], sorted(set(expected_pkgs) | owners), path)
+            self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES), path)
+            self.assertEqual(scope["metrics_binaries"], [], path)
+            self.assertTrue(scope["smoke"], path)
+            self.assertTrue(scope["lint"], path)
+            self.assertFalse(scope["console"], path)
+            self.assertFalse(scope["web"], path)
+            outputs = affected.format_ci_scope(scope)
+            metrics_flag = f"metrics={'true' if 'metrics' in expected_units else 'false'}"
+            for output in ("active=true", "lint=true", "clippy_scope=", "build=true", metrics_flag, "smoke=true"):
+                self.assertIn(output, outputs, path)
+
+    def test_helm_and_rust_change_keep_metrics_scoped_to_rust(self) -> None:
+        scope = self.scope("deploy/helm/templates/ingress.yaml", "apps/gw-sqs/src/main.rs")
+        self.assertEqual(scope["deploy_binaries"], sorted(affected.REQUIRED_BINARIES))
+        self.assertEqual(scope["metrics_binaries"], ["gamja-gw-sqs"])
+        self.assertEqual(scope["clippy_packages"], ["gamja-gw-sqs"])
+        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
+
+    def test_smoke_script_preserves_contracts_without_deploy_binaries(self) -> None:
+        scope = self.scope("scripts/ci/smoke_edge.sh")
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], ["contracts"])
+        self.assertEqual(scope["build_packages"], ["contracts"])
+        self.assertEqual(scope["clippy_packages"], [])
+        self.assertEqual(scope["fixed_units"], [])
+        self.assertTrue(scope["smoke"])
+        self.assertTrue(scope["lint"])
+        self.assertFalse(scope["console"])
+        self.assertFalse(scope["web"])
+        outputs = affected.format_ci_scope(scope)
+        for output in ("active=true", "lint=true", "clippy_scope=", "build=true", "metrics=false", "smoke=true"):
+            self.assertIn(output, outputs)
+
+    def test_missing_runtime_test_owner_fails_closed(self) -> None:
+        for missing_pkg, path in (
+            ("contracts", "deploy/docker/compose.yaml"),
+            ("id-vault", "deploy/helm/templates/ingress.yaml"),
+            ("contracts", "scripts/ci/deploy.py"),
+            ("contracts", "scripts/ci/smoke_edge.sh"),
+        ):
+            metadata = _metadata()
+            metadata["packages"] = [p for p in metadata["packages"] if p["name"] != missing_pkg]
+            metadata["workspace_members"] = [p["id"] for p in metadata["packages"]]
+            scope = affected.ci_scope([path], metadata)
+            self.assertTrue(scope["full"], (missing_pkg, path))
+
+    def test_local_non_ci_deploy_and_smoke_select_runtime_tests_without_reverse_closure(self) -> None:
+        for path, expected in (
+            ("deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"]),
+            ("scripts/ci/deploy.py", ["contracts"]),
+            ("scripts/ci/smoke_edge.sh", ["contracts"]),
+            ("scripts/ci/seccomp_profile.py", []),
+        ):
+            fallback, direct, affected_pkgs, _all_names = affected.compute_affected(
+                [path], _metadata(), changed_only=False, ci=False,
+            )
+            self.assertFalse(fallback, path)
+            self.assertEqual(direct, expected, path)
+            self.assertEqual(affected_pkgs, expected, path)
+
+    def test_owner_table_deploy_and_smoke_scopes_validate_against_real_workspace_plan(self) -> None:
+        metadata = affected.load_workspace_metadata()
+        workspace_pkgs = affected.workspace_names(metadata)
+        for path, owner in affected.NON_RUST_PACKAGE_INPUTS.items():
+            for pkg in (*owner.packages, *owner.runtime_tests):
+                self.assertIn(pkg, workspace_pkgs, path)
+        timings = pipeline.load_timings()
+        for path, expected_pkgs, expected_fixed in (
+            ("deploy/helm/templates/ingress.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("deploy/docker/compose.yaml", ["contracts", "id-vault"], ["deploy"]),
+            ("scripts/ci/deploy.py", ["contracts"], ["deploy", "metrics"]),
+            ("scripts/ci/seccomp_profile.py", [], ["deploy"]),
+            ("scripts/ci/smoke_edge.sh", ["contracts"], []),
+        ):
+            scope = affected.ci_scope([path], metadata)
+            self.assertFalse(scope["full"], path)
+            self.assertEqual(scope["packages"], expected_pkgs, path)
+            self.assertEqual(scope["fixed_units"], expected_fixed, path)
+            self.assertEqual(scope["clippy_packages"], [], path)
+            if "deploy" in expected_fixed:
+                expected_build = set(expected_pkgs) | set(affected.BINARY_PACKAGES.values())
+                expected_build.add(affected.WORKSPACE_HACK_PACKAGE)
+                self.assertEqual(scope["build_packages"], sorted(expected_build), path)
+            scoped = pipeline.scoped_timings(timings, scope)
+            plan = pipeline.plan_test_jobs(scoped)
+            errs = pipeline.verify_partitions(
+                plan, set(scope["packages"]), scoped, max_spread=1.0, fixed_units=set(scope["fixed_units"]),
+            )
+            self.assertEqual(errs, [], (path, errs))
+
+    def test_declared_standalone_inputs_are_inactive(self) -> None:
+        for path in ("apps/website/app/page.tsx", "apps/website/package-lock.json",
+                     "examples/rag/python/demo.py", "examples/rag/ts/package.json"):
+            scope = self.scope(path)
+            self.assertFalse(scope["full"], path)
+            self.assertEqual(scope["packages"], [], path)
+            self.assertEqual(scope["build_packages"], [], path)
+            self.assertEqual(scope["fixed_units"], [], path)
+            self.assertIn("active=false", affected.format_ci_scope(scope), path)
+        self.assertTrue(self.scope("apps/website-other/app/page.tsx")["full"])
+        self.assertTrue(self.scope("examples-other/rag/demo.py")["full"])
+
+    def test_driver_inputs_select_csi_and_its_spawn_consumers(self) -> None:
+        scope = self.scope("drivers/block/map.c")
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], ["gamja-csi"])
+        self.assertEqual(scope["clippy_packages"], ["gamja-csi"])
+        self.assertEqual(scope["test_packages"], ["gamja-csi"])
+        self.assertEqual(scope["deploy_binaries"], ["gamja-csi"])
+        self.assertEqual(scope["metrics_binaries"], ["gamja-csi"])
+        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
 
     def test_docs_only_has_empty_scope(self) -> None:
         scope = self.scope("README.md", "docs/README.md", "scripts/ci/README.md")
@@ -171,7 +324,7 @@ class CiScopeTest(unittest.TestCase):
             self.assertEqual(scope["clippy_packages"], ["dashboard", "gamja-console"], rust_path)
             self.assertEqual(
                 scope["build_packages"],
-                ["dashboard", "gamja", "gamja-agent", "gamja-console"],
+                ["dashboard", "gamja", "gamja-agent", "gamja-console", "gamja-id"],
                 rust_path,
             )
             self.assertEqual(scope["fixed_units"], ["deploy", "metrics"], rust_path)
@@ -761,6 +914,220 @@ class SpawnDeclarationTest(unittest.TestCase):
         }
         with self.assertRaisesRegex(AssertionError, "stale spawn declarations.*gamja-id"):
             assert_spawn_declarations("gamja", commented)
+
+
+REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+OTHER_REGISTRY = "registry+https://example.invalid/index"
+
+
+def package(name: str, version: str = "1.0.0", source: str = REGISTRY) -> dict:
+    return {"id": f"{source}#{name}@{version}", "name": name, "version": version, "source": source}
+
+
+def lockfile(packages: list[dict], version: int = 4) -> str:
+    lines = [f"version = {version}"]
+    for pkg in packages:
+        lines.extend(("", "[[package]]", f'name = {json.dumps(pkg["name"])}',
+                      f'version = {json.dumps(pkg["version"])}'))
+        for key in ("source", "checksum", "dependencies"):
+            if pkg.get(key) is not None:
+                value = pkg[key]
+                if key == "dependencies":
+                    value = [dep["name"] if isinstance(dep, dict) else dep for dep in value]
+                lines.append(f"{key} = {json.dumps(value)}")
+    return "\n".join(lines)
+
+
+def resolved_lock_fixture(*, leaf_version: str = "1.0.1") -> dict:
+    metadata = _metadata()
+    members = {pkg["name"]: pkg["id"] for pkg in metadata["packages"]}
+    leaf, bridge = package("leaf-dep", leaf_version), package("bridge")
+    same_name = package("leaf-dep", "1.0.1", OTHER_REGISTRY)
+    other_version = package("leaf-dep", "2.0.0")
+    external = [leaf, bridge, same_name, other_version]
+    # A transitive external dependency (including a renamed build edge) is
+    # visible only in Cargo's resolved graph, not the workspace manifest graph.
+    nodes = [
+        {"id": pkg["id"], "dependencies": [members[d["name"]] for d in pkg["dependencies"]
+                                             if d["name"] in members]}
+        for pkg in metadata["packages"]
+    ]
+    by_id = {node["id"]: node for node in nodes}
+    by_id[members["sqs"]]["dependencies"] = [bridge["id"]]
+    by_id[members["sqs"]]["deps"] = [{
+        "name": "renamed_bridge", "pkg": bridge["id"],
+        "dep_kinds": [{"kind": "build", "target": None}],
+    }]
+    by_id[members["tool"]]["dependencies"] = [same_name["id"], other_version["id"]]
+    nodes.extend({"id": pkg["id"], "dependencies": [leaf["id"]] if pkg == bridge else []}
+                 for pkg in external)
+    metadata["packages"].extend(external)
+    metadata["resolve"] = {"nodes": nodes}
+    return metadata
+
+
+class LockScopeTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.metadata = resolved_lock_fixture()
+        self.before = resolved_lock_fixture(leaf_version="1.0.0")
+        self.base_lock = lockfile(self.before["packages"])
+        self.head_lock = lockfile(self.metadata["packages"])
+
+    def scope(self, base: str, head: str, *files: str) -> dict:
+        return affected.ci_scope(
+            ["Cargo.lock", *files], self.metadata, lock_changes=affected.diff_lockfiles(base, head),
+        )
+
+    def test_leaf_bump_selects_sqs_reverse_and_spawn_closure_only(self) -> None:
+        changes = affected.diff_lockfiles(self.base_lock, self.head_lock)
+        self.assertEqual(changes.entries, {
+            ("leaf-dep", "1.0.0", REGISTRY), ("leaf-dep", "1.0.1", REGISTRY),
+        })
+        scope = self.scope(self.base_lock, self.head_lock)
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], ["gamja-gw-sqs", "sqs"])
+        self.assertEqual(scope["test_packages"], ["gamja-gw-sqs", "sqs"])
+        self.assertEqual(scope["clippy_packages"], scope["packages"])
+        self.assertEqual(scope["fixed_units"], ["deploy", "metrics"])
+        self.assertEqual(scope["deploy_binaries"], ["gamja-gw-sqs"])
+        self.assertEqual(scope["metrics_binaries"], ["gamja-gw-sqs"])
+        self.assertEqual(scope["build_packages"], ["gamja-gw-sqs", "sqs"])
+        self.assertTrue(scope["lint"])
+        self.assertTrue(scope["smoke"])
+        self.assertNotIn("tool", scope["build_packages"])
+
+    def test_resolved_normal_dev_and_build_edges_are_all_reachable(self) -> None:
+        changes = affected.diff_lockfiles(self.base_lock, self.head_lock)
+        sqs = next(n for n in self.metadata["resolve"]["nodes"] if n["id"] == "sqs 0.1.0")
+        for kind in (None, "dev", "build"):
+            sqs["deps"][0]["dep_kinds"][0]["kind"] = kind
+            self.assertEqual(affected.lock_affected_packages(self.metadata, changes),
+                             {"sqs", "gamja-gw-sqs"}, kind)
+
+    def test_same_identity_record_changes_are_not_ignored(self) -> None:
+        unrelated = next(p for p in self.metadata["packages"] if p["source"] == OTHER_REGISTRY)
+        unrelated["checksum"] = "a" * 64
+        scope = self.scope(self.head_lock, lockfile(self.metadata["packages"]))
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], ["tool"])
+        self.assertEqual(scope["build_packages"], ["tool"])
+        self.assertTrue(scope["lint"])
+        self.assertFalse(scope["smoke"])
+
+    def test_removed_dependency_marks_surviving_changed_record(self) -> None:
+        # Removing the old leaf alone cannot seed a head graph node. Cargo also
+        # updates the dependent's lock record when choosing an already locked version.
+        new = [dict(p) for p in self.metadata["packages"]]
+        old = [dict(p) for p in new] + [package("old-leaf")]
+        next(p for p in old if p["name"] == "tool")["dependencies"] = ["old-leaf"]
+        next(p for p in new if p["name"] == "tool")["dependencies"] = ["leaf-dep 2.0.0"]
+        scope = self.scope(lockfile(old), lockfile(new))
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], ["tool"])
+
+    def test_lock_plus_member_change_selects_full(self) -> None:
+        for packages in (
+            [*self.metadata["packages"], {"name": "new-member", "version": "0.1.0"}],
+            [p for p in self.metadata["packages"] if p["name"] != "tool"],
+        ):
+            scope = self.scope(self.base_lock, lockfile(packages))
+            self.assertTrue(scope["full"])
+            self.assertEqual(scope["packages"], sorted(GRAPH))
+        # Even an unchanged lock membership must agree with the head metadata.
+        self.metadata["workspace_members"].remove(next(p["id"] for p in self.metadata["packages"] if p["name"] == "tool"))
+        self.assertTrue(self.scope(self.base_lock, self.head_lock)["full"])
+
+    def test_root_manifest_and_lock_format_changes_select_full(self) -> None:
+        self.assertTrue(self.scope(self.base_lock, self.head_lock, "Cargo.toml")["full"])
+        self.assertTrue(self.scope(self.base_lock, lockfile(self.metadata["packages"], version=3))["full"])
+
+    def test_unparseable_or_invalid_lock_selects_full(self) -> None:
+        for invalid in ("[[package", "version = 4", "version = 4\npackage = [42]",
+                        self.head_lock + '\n[[package]]\nname = "tool"\nversion = "0.1.0"'):
+            for base, head in ((invalid, self.head_lock), (self.base_lock, invalid)):
+                scope = self.scope(base, head)
+                self.assertTrue(scope["full"], invalid)
+                self.assertEqual(scope["packages"], sorted(GRAPH))
+                self.assertTrue(scope["lint"])
+
+    def test_unavailable_or_incomplete_resolved_graph_selects_full(self) -> None:
+        self.metadata["resolve"] = None
+        self.assertTrue(self.scope(self.base_lock, self.head_lock)["full"])
+        self.metadata = resolved_lock_fixture()
+        self.metadata["resolve"]["nodes"].pop(0)
+        self.assertTrue(self.scope(self.base_lock, self.head_lock)["full"])
+
+    def test_lock_comment_only_still_runs_supply_chain_checks(self) -> None:
+        scope = self.scope(self.head_lock, "# refreshed lock\n" + self.head_lock)
+        self.assertFalse(scope["full"])
+        self.assertEqual(scope["packages"], [])
+        self.assertEqual(scope["build_packages"], [])
+        self.assertTrue(scope["lint"])
+        self.assertIn("active=true", affected.format_ci_scope(scope))
+        self.assertIn("clippy_scope=", affected.format_ci_scope(scope))
+
+    def test_resolved_metadata_prefers_offline_and_never_unlocks(self) -> None:
+        failed = subprocess.CompletedProcess([], 1, stdout="", stderr="not cached")
+        success = subprocess.CompletedProcess([], 0, stdout=json.dumps(self.metadata))
+        with patch.object(affected, "run_capture", side_effect=[failed, success]) as run:
+            self.assertEqual(affected.load_workspace_metadata(resolved=True), self.metadata)
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["cargo", "metadata", "--format-version=1", "--all-features", "--locked", "--offline"],
+            ["cargo", "metadata", "--format-version=1", "--all-features", "--locked"],
+        ])
+        with patch.object(affected, "run_capture", return_value=failed) as run:
+            with self.assertRaises(SystemExit):
+                affected.load_workspace_metadata(resolved=True)
+            self.assertEqual(run.call_count, 2)
+
+    def test_committed_lock_uses_same_merge_base_and_head_as_diff(self) -> None:
+        results = [subprocess.CompletedProcess([], 0, stdout=s) for s in (
+            "merge-base-sha\n", self.base_lock, self.head_lock,
+        )]
+        with patch.object(affected, "run_capture", side_effect=results) as run:
+            self.assertEqual(affected.read_lock_changes("base", committed_only=True),
+                             affected.diff_lockfiles(self.base_lock, self.head_lock))
+        self.assertEqual([call.args[0] for call in run.call_args_list], [
+            ["git", "merge-base", "base", "HEAD"],
+            ["git", "show", "merge-base-sha:Cargo.lock"],
+            ["git", "show", "HEAD:Cargo.lock"],
+        ])
+
+    def test_local_lock_uses_working_copy_and_unreadable_diff_fails_closed(self) -> None:
+        results = [subprocess.CompletedProcess([], 0, stdout=s) for s in ("merge-base-sha\n", self.base_lock)]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            (root / "Cargo.lock").write_text(self.head_lock, encoding="utf-8")
+            with patch.object(affected, "ROOT", root), patch.object(affected, "run_capture", side_effect=results):
+                self.assertEqual(affected.read_lock_changes("base", committed_only=False),
+                                 affected.diff_lockfiles(self.base_lock, self.head_lock))
+            (root / "Cargo.lock").unlink()
+            with patch.object(affected, "ROOT", root), patch.object(affected, "run_capture", side_effect=results):
+                self.assertIsNone(affected.read_lock_changes("base", committed_only=False))
+        with patch.object(affected, "run_capture", side_effect=SystemExit("missing base")):
+            self.assertIsNone(affected.read_lock_changes("base", committed_only=True))
+
+    def test_scope_loader_fails_closed_without_resolved_metadata(self) -> None:
+        changes = affected.diff_lockfiles(self.base_lock, self.head_lock)
+        with patch.object(affected, "read_lock_changes", return_value=changes), patch.object(
+            affected, "load_workspace_metadata", side_effect=[_metadata(), SystemExit("not available")],
+        ) as load:
+            metadata, diff = affected.load_scope_inputs(["Cargo.lock"], "base", committed_only=True)
+        self.assertEqual([call.kwargs for call in load.call_args_list], [{}, {"resolved": True}])
+        self.assertIsNone(diff)
+        self.assertTrue(affected.ci_scope(["Cargo.lock"], metadata, lock_changes=diff)["full"])
+
+    def test_workspace_trigger_skips_lock_resolution(self) -> None:
+        for trigger in ("Cargo.toml", "crates/workspace-hack/src/lib.rs"):
+            with self.subTest(trigger=trigger), patch.object(affected, "read_lock_changes") as read, patch.object(
+                affected, "load_workspace_metadata", return_value=_metadata(),
+            ) as load:
+                files = ["Cargo.lock", trigger]
+                metadata, changes = affected.load_scope_inputs(files, "base", committed_only=True)
+                read.assert_not_called()
+                load.assert_called_once_with()
+                self.assertIsNone(changes)
+                self.assertTrue(affected.ci_scope(files, metadata)["full"])
 
 
 class ConsoleDistAuditTest(unittest.TestCase):

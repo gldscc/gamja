@@ -2,6 +2,7 @@ use super::{full_schema, put_v, vec_req};
 use crate::{
     engine::{
         KvDurabilityPort, TableEngine,
+        bridge::BridgeSlot,
         codec::{ROW_TAG_SLAB, decode_raw_or_slab, decode_slab_row_ptrs},
         store_io::load_centroid_directory,
     },
@@ -33,43 +34,112 @@ use volume::{DEFAULT_KV_COMMIT_TIMEOUT, KvOp, Store};
 enum Fault {
     AppliedUnknown,
     UnappliedUnknown,
-    BeforeDrain,
+    Rejected,
     BeforeIntentDelete,
 }
 
-struct InterruptedMigration {
+#[derive(Debug, PartialEq)]
+enum Event {
+    Gate,
+    Commit(u64),
+    Notify(u64),
+}
+
+struct RecordingMigration {
+    probe: TableEngine,
+    events: parking_lot::Mutex<Vec<Event>>,
     inner: Arc<ReplicatedTableKvBridge>,
-    fault: Fault,
+    fault: Option<Fault>,
     commits: AtomicUsize,
 }
 
-impl KvDurabilityPort for InterruptedMigration {
+impl RecordingMigration {
+    fn attach(
+        owner: &Arc<Store>,
+        replica: &Arc<Store>,
+        slab: Arc<dyn SlabPort>,
+        fault: Option<Fault>,
+    ) -> (TableEngine, Arc<Self>) {
+        let mut engine = TableEngine::new(owner.clone(), slab);
+        let bridge = Arc::new(Self {
+            probe: engine.clone(),
+            inner: ReplicatedTableKvBridge::primary(owner.clone(), replica.clone()),
+            events: parking_lot::Mutex::default(),
+            commits: AtomicUsize::new(0),
+            fault,
+        });
+        engine.bridge = BridgeSlot::some(bridge.clone());
+        (engine, bridge)
+    }
+
+    fn record_unlocked(&self, scope: u64, event: Event) {
+        let _maint = self
+            .probe
+            .vector_maint_lock
+            .try_lock()
+            .expect("maintenance lock held during callback");
+        let _guard = self.probe.lock_write_shard(TableId(scope));
+        self.events.lock().push(event);
+    }
+
+    fn assert_events(&self, count: usize) {
+        let events = self.events.lock();
+        assert_eq!(events.first(), Some(&Event::Gate));
+        assert_eq!(events.len(), 1 + count * 2, "{events:?}");
+        for i in 1..=count {
+            let Event::Commit(generation) = events[i] else {
+                panic!("expected commit: {events:?}")
+            };
+            assert_eq!(events[count + i], Event::Notify(generation));
+        }
+    }
+}
+
+impl KvDurabilityPort for RecordingMigration {
+    fn after_commit(&self, scope: u64, generation: u64) -> Result<()> {
+        self.record_unlocked(scope, Event::Notify(generation));
+        Ok(())
+    }
+
     fn before_write(&self, scope: u64) -> Result<()> {
-        if matches!(self.fault, Fault::BeforeDrain) && self.commits.load(Ordering::Relaxed) == 1 {
-            return Err(Error::Backend(
-                "interrupted before draining the intent".into(),
-            ));
+        self.record_unlocked(scope, Event::Gate);
+        if matches!(self.fault, Some(Fault::Rejected)) {
+            return Err(Error::Backend("migration rejected".into()));
         }
         self.inner.before_write(scope)
     }
 
-    fn commit_kv_ops(&self, scope: u64, ops: &[u8]) -> Result<bool> {
+    fn commit_kv_ops_with_generation(&self, scope: u64, ops: &[u8]) -> Result<Option<u64>> {
         let call = self.commits.fetch_add(1, Ordering::Relaxed);
         match (call, self.fault) {
-            (0, Fault::UnappliedUnknown) => {
+            (0, Some(Fault::UnappliedUnknown)) => {
                 return Err(Error::OutcomeUnknown("rewrite did not apply".into()));
             }
-            (1, Fault::BeforeIntentDelete) => {
+            (1, Some(Fault::BeforeIntentDelete)) => {
                 return Err(Error::Backend(
                     "interrupted before deleting the intent".into(),
                 ));
             }
             _ => {}
         }
-        let applied = self.inner.commit_kv_ops(scope, ops)?;
-        if call == 0 && matches!(self.fault, Fault::AppliedUnknown) {
+        let applied = self.inner.commit_kv_ops_with_generation(scope, ops)?;
+        let store = self.probe.store();
+        let projected = store.generation()?;
+        assert_eq!(applied, Some(projected));
+        if call == 0 && matches!(self.fault, Some(Fault::AppliedUnknown)) {
             return Err(Error::OutcomeUnknown("rewrite applied".into()));
         }
+        self.events.lock().push(Event::Commit(projected));
+        // Force an unrelated table write and checkpoint before returning the receipt.
+        // Any post-bridge Store sample would now report the other table's generation.
+        let other = keys::spfresh_dir_format_key(TableId(scope + 1), 1)?;
+        store.commit_kv_ops(
+            &[KvOp::Put(&other, &DIRECTORY_FORMAT_STAMP)],
+            DEFAULT_KV_COMMIT_TIMEOUT,
+        )?;
+        store.flush_delta_overlay()?;
+        assert!(store.generation()? > projected);
+        store.commit_kv_ops(&[KvOp::Delete(&other)], DEFAULT_KV_COMMIT_TIMEOUT)?;
         Ok(applied)
     }
 }
@@ -100,7 +170,7 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
     let faults = [
         Fault::AppliedUnknown,
         Fault::UnappliedUnknown,
-        Fault::BeforeDrain,
+        Fault::Rejected,
         Fault::BeforeIntentDelete,
     ];
     for (shard, fault) in faults.into_iter().enumerate() {
@@ -183,22 +253,19 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             Err(Error::Corruption(_))
         ));
 
-        let bridge = Arc::new(InterruptedMigration {
-            inner: ReplicatedTableKvBridge::primary(Arc::clone(&primary), Arc::clone(&follower)),
-            fault: *fault,
-            commits: AtomicUsize::new(0),
-        });
-        let interrupted = TableEngine::with_bridge(Arc::clone(&primary), bridge, slab);
+        let (interrupted, bridge) =
+            RecordingMigration::attach(&primary, &follower, slab, Some(*fault));
         let result = interrupted.activate_vector_directory_format();
         match fault {
             Fault::AppliedUnknown | Fault::UnappliedUnknown => {
                 assert!(matches!(result, Err(Error::OutcomeUnknown(_))));
             }
-            Fault::BeforeDrain | Fault::BeforeIntentDelete => {
+            Fault::Rejected | Fault::BeforeIntentDelete => {
                 assert!(matches!(result, Err(Error::Backend(_))));
             }
         }
-        let applied = !matches!(fault, Fault::UnappliedUnknown);
+        bridge.assert_events(usize::from(matches!(fault, Fault::BeforeIntentDelete)));
+        let applied = !matches!(fault, Fault::UnappliedUnknown | Fault::Rejected);
         for store in [&primary, &follower] {
             let snap = store.snapshot()?;
             let raw = snap.get(&dir_key)?.unwrap();
@@ -237,13 +304,14 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             )
         };
         let slab: Arc<dyn SlabPort> = cluster.slab.clone();
-        let bridge = ReplicatedTableKvBridge::primary(Arc::clone(owner), Arc::clone(replica));
-        let engine = TableEngine::with_bridge(Arc::clone(owner), bridge, slab);
+        let (engine, bridge) = RecordingMigration::attach(owner, replica, slab, None);
         let refs_before = slab_live_extent_count(&cluster.slab);
         engine.activate_vector_directory_format()?;
         engine.activate_vector_directory_format()?;
-        let expected_release =
-            u64::from(matches!(fault, Fault::AppliedUnknown | Fault::BeforeDrain));
+        // The second activation must not even gate an already stamped directory.
+        let rewrite = matches!(fault, Fault::UnappliedUnknown | Fault::Rejected);
+        bridge.assert_events(if rewrite { 3 } else { 2 });
+        let expected_release = u64::from(matches!(fault, Fault::AppliedUnknown));
         assert_eq!(
             slab_live_extent_count(&cluster.slab),
             refs_before - expected_release
@@ -264,6 +332,9 @@ fn directory_upgrade_resumes_after_restart_and_follower_takeover() -> Result<()>
             assert_eq!(dir.config.nlist_target, NlistTarget::Configured(7));
             assert_eq!(dir.encode()?, encoded);
         }
+        // Limit the recording probe to activation. Maintenance has its own lock protocol.
+        let engine =
+            TableEngine::with_bridge(owner.clone(), bridge.inner.clone(), cluster.slab.clone());
         let cas = cluster.slab.cas_index();
         let hit = engine.vector_query(&query)?.hits.remove(0);
         assert_eq!((hit.key, hit.score.to_bits()), (key, distance));

@@ -2,6 +2,7 @@
 //! `MemoryLease`-bounded buffering, background CoW B+Tree merge, and RPO=0 WAL recovery.
 
 mod bg_flush;
+mod commit;
 mod flush;
 #[cfg(test)]
 pub(in crate::transaction) use flush::inject;

@@ -9,8 +9,8 @@ use contracts::{
 use model::{Error, Result};
 use std::{
     sync::{
-        Arc,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -142,10 +142,14 @@ fn tkv1_decoder<'a>(store: &Store, bytes: &'a [u8]) -> Result<Tkv1Decoder<'a>> {
 }
 
 pub(crate) fn apply_tkv1_bytes(store: &Store, bytes: &[u8]) -> Result<bool> {
+    apply_tkv1_with_generation(store, bytes).map(|generation| generation.is_some())
+}
+
+pub(super) fn apply_tkv1_with_generation(store: &Store, bytes: &[u8]) -> Result<Option<u64>> {
     let decoder = tkv1_decoder(store, bytes)?;
     if decoder.operation_count() == 0 {
         decoder.visit(is_allowed_tkv1_kv_key, |_| {})?;
-        return Ok(true);
+        return store.generation().map(Some);
     }
     let reservation = ApplyReservation::new(store, decoder.operation_count())?;
     apply_ops_to_store(store, decoder, &reservation, None, ApplyMode::Local)
@@ -170,7 +174,7 @@ fn apply_cow_kv_ops_to_store(
     guards: &[KvGuard<'_>],
     ops: &[KvOp<'_>],
     mode: ApplyMode,
-) -> Result<bool> {
+) -> Result<Option<u64>> {
     let puts_pin = ops
         .iter()
         .any(|op| matches!(op, KvOp::Put(k, _) if k.starts_with(branch::keys::PIN)));
@@ -200,15 +204,17 @@ fn apply_cow_kv_ops_to_store(
     };
     let timeout = Duration::from_secs(10);
     let res = match mode {
-        ApplyMode::Local => store.transaction_wait(timeout, operation),
-        ApplyMode::Approved => store.approved_cow_transaction_wait(timeout, operation),
+        ApplyMode::Local => store.transaction_wait_with_generation(timeout, operation),
+        ApplyMode::Approved => {
+            store.approved_cow_transaction_wait_with_generation(timeout, operation)
+        }
     };
-    if ((res.is_err() || matches!(res, Ok(false))) && puts_pin)
-        || (matches!(res, Ok(true)) && deletes_pin)
+    if ((res.is_err() || matches!(res, Ok((false, _)))) && puts_pin)
+        || (matches!(res, Ok((true, _))) && deletes_pin)
     {
         crate::branch::pin_cache_for_store(store.id()).note_pin_deleted();
     }
-    res
+    res.map(|(applied, generation)| applied.then_some(generation))
 }
 
 struct ApplyReservation {
@@ -234,7 +240,7 @@ fn apply_ops_to_store(
     reservation: &ApplyReservation,
     observer: Option<&TableKvProjectObserver>,
     mode: ApplyMode,
-) -> Result<bool> {
+) -> Result<Option<u64>> {
     let count = decoder.operation_count();
     if count != reservation.count {
         return Err(Error::Corruption(
@@ -257,7 +263,7 @@ fn apply_ops_to_store(
         TableKvOp::AssertEq(k, v) => guards.push(KvGuard::Equal(k, v)),
     })?;
     if count == 0 {
-        return Ok(true);
+        return store.generation().map(Some);
     }
     #[cfg(test)]
     if matches!(mode, ApplyMode::Approved)
@@ -273,14 +279,20 @@ fn apply_ops_to_store(
         apply_cow_kv_ops_to_store(store, &guards, &kv_ops, mode)?
     } else {
         match mode {
-            ApplyMode::Local if guards.is_empty() => {
-                store.commit_kv_ops(&kv_ops, timeout).map(|()| true)
+            ApplyMode::Local if guards.is_empty() => store
+                .commit_kv_ops_with_generation(&kv_ops, timeout)
+                .map(Some),
+            ApplyMode::Local => {
+                store.commit_kv_ops_checked_with_generation(&guards, &kv_ops, timeout)
             }
-            ApplyMode::Local => store.commit_kv_ops_checked(&guards, &kv_ops, timeout),
-            ApplyMode::Approved => store.commit_approved_kv_ops(&guards, &kv_ops, timeout),
+            ApplyMode::Approved => {
+                store.commit_approved_kv_ops_with_generation(&guards, &kv_ops, timeout)
+            }
         }?
     };
-    if applied && let Some(observer) = observer {
+    if applied.is_some()
+        && let Some(observer) = observer
+    {
         observer(&kv_ops);
     }
     Ok(applied)
@@ -304,7 +316,7 @@ impl TableKvPreparedStage {
 
 pub(crate) struct TableKvPreparedContext {
     payload: Bytes,
-    applied: Arc<AtomicBool>,
+    applied: Arc<OnceLock<Option<u64>>>,
     reservation: ApplyReservation,
 }
 
@@ -336,7 +348,9 @@ impl TableKvPreparedContext {
         let applied =
             apply_ops_to_store(store, decoder, &self.reservation, None, ApplyMode::Approved)
                 .map_err(approved_projection_error)?;
-        self.applied.store(applied, Ordering::Release);
+        self.applied
+            .set(applied)
+            .map_err(|_| Error::corruption("duplicate KV projection receipt"))?;
         Ok(())
     }
 }
@@ -345,7 +359,7 @@ pub(crate) fn prepare_batch(
     store: &Store,
     table_id: u64,
     batch: ValidatedTableKvBatch,
-    applied: Arc<AtomicBool>,
+    applied: Arc<OnceLock<Option<u64>>>,
 ) -> Result<(TableKvPreparedStage, TableKvPreparedContext)> {
     let ValidatedTableKvBatch {
         payload: encoded_ops,
@@ -531,7 +545,7 @@ mod tests {
         ));
         let validated = ValidatedTableKvBatch::new(&store, batch.clone())?;
         assert!(matches!(
-            prepare_batch(&store, 1, validated, Arc::new(AtomicBool::new(false))),
+            prepare_batch(&store, 1, validated, Arc::new(OnceLock::new())),
             Err(Error::ResourceExhausted(_))
         ));
         assert!(matches!(
@@ -637,7 +651,7 @@ mod tests {
             }]))?;
             executor.prepared(receipt, ())?;
 
-            let applied = Arc::new(AtomicBool::new(false));
+            let applied = Arc::new(OnceLock::new());
             let (mut stage, context) = prepare_batch(
                 &store,
                 1,
@@ -661,7 +675,7 @@ mod tests {
                             .commit_batch(&mut records, |_, payload, record| {
                                 let wal_bytes = store.overlay_wal_used_bytes()?;
                                 assert_count_error(context.project(&store, payload, record));
-                                assert!(!applied.load(Ordering::Acquire));
+                                assert!(applied.get().is_none());
                                 // Keep the inconsistent approval record for the recovery attempt.
                                 assert_unchanged(&store, wal_bytes)
                             })

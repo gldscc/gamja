@@ -90,7 +90,7 @@ impl DecisionEngine {
         self.history.attach_card_review(card_id, review);
     }
 
-    /// Run `IncidentCoalescer` -> `MaintenanceConflictGuard` -> `DecisionEngine::evaluate_alert`.
+    /// Coalesce duplicates and suppress maintenance conflicts before evaluating a new root.
     pub async fn process_with_coalescer(
         &mut self,
         ctx: CoalescedDecisionContext<'_>,
@@ -117,12 +117,7 @@ impl DecisionEngine {
             CoalesceDecision::NewRoot(inc) => inc,
         };
 
-        if let Some(marker) = ctx.maintenance.active_conflict(
-            &ctx.alert.cluster,
-            Some(&ctx.alert.zone),
-            Some(&ctx.alert.subject),
-            now_ms,
-        ) {
+        if let Some(marker) = ctx.maintenance.active_for_alert(ctx.alert) {
             let marker_id = marker.marker_id.clone();
             let kind = marker.kind;
             let features = ClusterFeatureVector::extract(ctx.alert, None, None);
@@ -145,16 +140,19 @@ impl DecisionEngine {
         }
 
         let eval = self
-            .evaluate_alert(EvaluateAlertContext {
-                alert: ctx.alert,
-                incident_id: &incident.incident_id,
-                snapshot: None,
-                maintenance: ctx.maintenance,
-                backend: ctx.backend,
-                audit: ctx.audit,
-                cards: ctx.cards,
-                next_card_seq: ctx.next_card_seq,
-            })
+            .evaluate_resolved(
+                EvaluateAlertContext {
+                    alert: ctx.alert,
+                    incident_id: &incident.incident_id,
+                    snapshot: None,
+                    maintenance: ctx.maintenance,
+                    backend: ctx.backend,
+                    audit: ctx.audit,
+                    cards: ctx.cards,
+                    next_card_seq: ctx.next_card_seq,
+                },
+                None,
+            )
             .await;
         CoalescedDecisionOutcome::Evaluated {
             incident_id: incident.incident_id,
@@ -165,6 +163,15 @@ impl DecisionEngine {
     /// Deterministically extract features, match rules, enforce PolicyGate, execute Tier-1
     /// (with post-action verification & auto-rollback) or issue Tier-2 HumanApprovalCards.
     pub async fn evaluate_alert(&mut self, ctx: EvaluateAlertContext<'_>) -> DecisionEvalResult {
+        let marker = ctx.maintenance.active_for_alert(ctx.alert);
+        self.evaluate_resolved(ctx, marker).await
+    }
+
+    async fn evaluate_resolved(
+        &mut self,
+        ctx: EvaluateAlertContext<'_>,
+        marker: Option<&crate::MaintenanceMarker>,
+    ) -> DecisionEvalResult {
         let EvaluateAlertContext {
             alert,
             incident_id,
@@ -177,24 +184,16 @@ impl DecisionEngine {
         } = ctx;
         let now_ms = alert.timestamp_ms;
         let actor = AuditLog::autopilot_actor(NATIVE_DECISION_ACTOR);
-        let active_marker = maintenance.active_conflict(
-            &alert.cluster,
-            Some(&alert.zone),
-            Some(&alert.subject),
-            now_ms,
-        );
-        let maintenance_active = active_marker.is_some();
-        let maintenance_marker_id = active_marker.map(|m| m.marker_id.clone());
+        let maintenance_marker_id = marker.map(|m| m.marker_id.clone());
 
         let evidence = match PlaybookKind::from_alert(alert) {
             Some(pb) => Some(collect_preflight_evidence(pb, &alert.subject, backend).await),
             None => None,
         };
         let features = ClusterFeatureVector::extract(alert, evidence.as_ref(), snapshot);
-        let matched = self.rules.match_rule(&features).cloned();
         let prescription_id = self.history.allocate_id();
 
-        let Some(rule) = matched else {
+        let Some(rule) = self.rules.match_rule(&features) else {
             return self.history.record_default_advisory(DefaultAdvisoryArgs {
                 prescription_id,
                 incident_id,
@@ -219,13 +218,13 @@ impl DecisionEngine {
             .seq;
 
         let outcome = evaluate_matched_rule(RuleEvalContext {
-            rule: &rule,
+            rule,
             alert,
             incident_id,
             features: &features,
             evidence: evidence.as_ref(),
             maintenance,
-            maintenance_active,
+            maintenance_marker: marker,
             backend,
             audit,
             actor: &actor,
@@ -238,9 +237,9 @@ impl DecisionEngine {
         let prescription = DecisionPrescription {
             prescription_id,
             incident_id: incident_id.to_owned(),
-            rule_id: rule.rule_id,
-            title: rule.title,
-            root_cause: rule.root_cause,
+            rule_id: rule.rule_id.clone(),
+            title: rule.title.clone(),
+            root_cause: rule.root_cause.clone(),
             confidence_pct: rule.confidence_pct,
             tier: rule.action.action_tier(),
             recommended_action: outcome.recommended_action,
@@ -266,3 +265,6 @@ impl DecisionEngine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

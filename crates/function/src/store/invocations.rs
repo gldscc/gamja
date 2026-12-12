@@ -1,6 +1,10 @@
 //! `_gamja.function.invocations` TTL table persistence over `PlatformTableClient`.
 #![forbid(unsafe_code)]
 
+mod history;
+use crate::history::{
+    GetInvocationRequest, InvocationSummary, ListInvocationsRequest, ListInvocationsResponse,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::Arc,
@@ -411,48 +415,24 @@ impl InvocationRecordStore for PlatformFunctionMetadataStore {
         pending
     }
 
-    async fn list_invocation_records(
+    async fn list_invocations(
         &self,
         namespace: &str,
-        function_name: &str,
-        limit: usize,
-    ) -> FunctionResult<Vec<InvocationRecord>> {
+        request: ListInvocationsRequest,
+    ) -> FunctionResult<ListInvocationsResponse> {
         let ns = namespace.to_owned();
-        let name = function_name.to_owned();
-        self.blocking(move |store| {
-            let key = FunctionKey::new(&ns, &name);
-            let Some(parent) = store
-                .functions
-                .read::<crate::record::FunctionRecord>(&store.client, key.parent(&store))?
-            else {
-                return Ok(Vec::new());
-            };
-            let pk = invocation_pk(&ns, &name, &parent.record.instance_id);
-            let page = store
-                .client
-                .tables()
-                .query(&QueryReq {
-                    table_id: store.invocations_table_id,
-                    index_name: None,
-                    key_condition: KeyCondition {
-                        expression: "#pk = :pk".into(),
-                        expr_attr_names: [("#pk".into(), PK_ATTR.into())].into(),
-                        expr_attr_values: [(":pk".into(), AttributeValue::S(pk))].into(),
-                    },
-                    filter: None,
-                    projection_expr: None,
-                    expr_attr_names: Default::default(),
-                    scan_index_forward: true,
-                    limit: limit.clamp(1, 500),
-                    exclusive_start_key: None,
-                    consistent_read: true,
-                })
-                .map_err(service_error)?;
-            page.items.iter().map(decode_record).collect()
-        })
-        .await
+        self.blocking(move |store| store.list_invocations_blocking(&ns, request))
+            .await
     }
-
+    async fn get_invocation(
+        &self,
+        namespace: &str,
+        request: GetInvocationRequest,
+    ) -> FunctionResult<InvocationSummary> {
+        let ns = namespace.to_owned();
+        self.blocking(move |store| store.get_invocation_blocking(&ns, request))
+            .await
+    }
     async fn wait_in_flight(&self) {
         self.invocation_write_gate.wait_async().await;
     }

@@ -22,7 +22,7 @@ use contracts::{
 use model::{Error, Result, cdc::Sketch};
 use parking_lot::Mutex;
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     io::Read,
     sync::{
         Arc,
@@ -44,6 +44,7 @@ fn count_prefix(snap: &volume::Snapshot, prefix: &[u8]) -> Result<usize> {
 struct RefCountSpySlab {
     inner: Arc<dyn SlabPort>,
     refs: Mutex<HashMap<(SlabId, u32, ContentId), usize>>,
+    observed_releases: Mutex<HashSet<[u8; 32]>>,
     put_calls: AtomicU64,
     pin_calls: AtomicU64,
     release_calls: AtomicU64,
@@ -54,6 +55,7 @@ impl RefCountSpySlab {
         Arc::new(Self {
             inner,
             refs: Mutex::new(HashMap::new()),
+            observed_releases: Mutex::default(),
             put_calls: AtomicU64::new(0),
             pin_calls: AtomicU64::new(0),
             release_calls: AtomicU64::new(0),
@@ -69,6 +71,7 @@ impl RefCountSpySlab {
     }
 
     fn record_dec(&self, ptr: &ExtentPtr) {
+        self.release_calls.fetch_add(1, Ordering::Relaxed);
         let mut guard = self.refs.lock();
         let k = Self::key(ptr);
         if let Some(rc) = guard.get_mut(&k) {
@@ -162,17 +165,26 @@ impl SlabPort for RefCountSpySlab {
 
     fn release(&self, ptr: &ExtentPtr) -> Result<()> {
         self.inner.release(ptr)?;
-        self.release_calls.fetch_add(1, Ordering::Relaxed);
         self.record_dec(ptr);
         Ok(())
     }
 
     fn release_batch(&self, ptrs: &[ExtentPtr]) -> Result<()> {
         self.inner.release_batch(ptrs)?;
-        self.release_calls
-            .fetch_add(ptrs.len() as u64, Ordering::Relaxed);
         for p in ptrs {
             self.record_dec(p);
+        }
+        Ok(())
+    }
+
+    fn release_idempotent_batch(&self, items: &[([u8; 32], ExtentPtr)]) -> Result<()> {
+        // Always send retries to the fabric. Only deduplicate the spy's observations.
+        self.inner.release_idempotent_batch(items)?;
+        let mut observed = self.observed_releases.lock();
+        for (token, ptr) in items {
+            if observed.insert(*token) {
+                self.record_dec(ptr);
+            }
         }
         Ok(())
     }
@@ -248,6 +260,30 @@ fn open_cluster_slab_fabric(
         cfg,
         Arc::clone(shard_tx) as Arc<dyn replication::slab::ShardTransport>,
     )?))
+}
+
+#[test]
+fn wave16b_replayed_release_preserves_shared_pin() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tx = open_cluster_block_transport(dir.path(), "slabs")?;
+    let fabric = open_cluster_slab_fabric(dir.path(), "meta", 1, &tx)?;
+    let spy = RefCountSpySlab::wrap(fabric.clone());
+    let payload = vec![42; 8192];
+    let ptr = spy.put(&payload)?;
+    let pinned = spy.pin(&ptr)?;
+    let slab_id = ptr.slab_id;
+    let batch = [([1; 32], ptr)];
+    spy.release_idempotent_batch(&batch)?;
+    spy.release_idempotent_batch(&batch)?;
+    assert_eq!(spy.refcount(&pinned), 1);
+    assert_eq!(fabric.cas_index().slab_live_extents(slab_id), Some(1));
+    assert_eq!(spy.get(&pinned)?.as_ref(), payload);
+    spy.release_idempotent_batch(&[([2; 32], pinned)])?;
+    assert_eq!(spy.total_live_refs(), 0);
+    assert_eq!(spy.release_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(fabric.cas_index().live_bytes(), 0);
+    assert_eq!(fabric.cas_index().slab_live_extents(slab_id), Some(0));
+    Ok(())
 }
 
 #[test]

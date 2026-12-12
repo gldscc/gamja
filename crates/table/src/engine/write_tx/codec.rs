@@ -21,9 +21,9 @@ impl TableWriteTx {
     ///
     /// Pure KV batches commit via [`Store::commit_kv_ops`] (RPO=0 delta overlay WAL);
     /// batches containing CoW generation branch keys delegate to [`Self::apply_to_store_cow`].
-    pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<()> {
+    pub fn apply_to_store(&self, store: &Store, timeout: Duration) -> Result<u64> {
         if self.staged.is_empty() {
-            return Ok(());
+            return store.generation();
         }
         if !self.staged.keys().any(|key| is_cow_gen_key(key)) {
             let mut ops = Vec::with_capacity(self.staged.len());
@@ -33,9 +33,11 @@ impl TableWriteTx {
                     StagedValue::Delete => ops.push(KvOp::Delete(key)),
                 }
             }
-            return store.commit_kv_ops(&ops, timeout);
+            return store.commit_kv_ops_with_generation(&ops, timeout);
         }
-        store.local_cow_transaction_wait(timeout, |tx| self.stage_cow(tx))
+        store
+            .local_cow_transaction_wait_with_generation(timeout, |tx| self.stage_cow(tx))
+            .map(|(_, generation)| generation)
     }
 
     /// Applies all staged mutations via [`Store::transaction_wait`] (CoW B+Tree commit).

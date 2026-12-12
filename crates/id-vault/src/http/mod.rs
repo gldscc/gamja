@@ -385,7 +385,7 @@ pub(crate) async fn require_operator_or_tenant_iam(
 
 fn parse_share_input(v: &Value) -> Result<crate::crypto::ShamirShare> {
     if let Some(obj) = v.get("share") {
-        return serde_json::from_value(obj.clone())
+        return serde::Deserialize::deserialize(obj)
             .map_err(|_| Error::InvalidArgument("invalid share object".into()));
     }
     let raw = req_str(v, "key")?;
@@ -510,6 +510,37 @@ fn body_collect_error_response(err: BodyCollectError) -> Response<Full<Bytes>> {
 mod tests {
     use super::*;
     use http_body_util::BodyExt;
+
+    #[test]
+    fn share_input_preserves_struct_and_key_representations() {
+        let expected = crate::crypto::ShamirShare {
+            index: u8::MAX,
+            value_b64: "AQI=".into(),
+        };
+        for request in [
+            json!({"share": {"index": 255, "value_b64": "AQI=", "extra": [{"ignored": true}]}, "key": "1:Aw=="}),
+            json!({"share": [255, "AQI="]}),
+            json!({"key": " 255 : AQI= "}),
+        ] {
+            assert_eq!(parse_share_input(&request).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn invalid_share_cannot_fall_through_to_a_valid_key() {
+        for share in [
+            Value::Null,
+            json!({"index": 256, "value_b64": "AQI="}),
+            json!({"index": 1}),
+            json!({"index": 1, "value_b64": false}),
+        ] {
+            let request = json!({"share": share, "key": "1:AQI="});
+            assert!(matches!(
+                parse_share_input(&request),
+                Err(Error::InvalidArgument(message)) if message == "invalid share object"
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn json_wrappers_preserve_status_media_type_and_exact_bytes() {

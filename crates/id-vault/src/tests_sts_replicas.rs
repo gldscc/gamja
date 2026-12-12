@@ -30,16 +30,41 @@ use std::sync::{
 };
 use transport::id_vault_rpc::{IdVaultRpcHandler, ServiceStsCredentials};
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum PauseAt {
+    TailRead,
+    BeforePut,
+    AfterPut,
+}
+
+struct Pause {
+    at: PauseAt,
+    entered: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
 /// Shared-store `TablePort` that can fail every write to one table (the audit log).
 struct FailingTable {
     inner: Arc<dyn TablePort>,
     table: TableId,
     fail: AtomicBool,
+    pause: Mutex<Option<Pause>>,
     reads: Mutex<Vec<QueryReq>>,
     fail_continuation: AtomicBool,
 }
 
 impl FailingTable {
+    fn pause_once(&self, at: PauseAt) {
+        let pause = self.pause.lock().take_if(|p| p.at == at);
+        if let Some(pause) = pause {
+            pause.entered.send(()).unwrap();
+            pause
+                .release
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+        }
+    }
+
     fn check(&self, table: TableId) -> Result<()> {
         if table == self.table && self.fail.load(Ordering::Acquire) {
             return Err(Error::backend_message("injected audit store write failure"));
@@ -51,7 +76,14 @@ impl FailingTable {
 impl TablePort for FailingTable {
     fn put_item(&self, req: &PutItemReq) -> Result<PutItemResp> {
         self.check(req.table_id)?;
-        self.inner.put_item(req)
+        if req.table_id == self.table {
+            self.pause_once(PauseAt::BeforePut);
+        }
+        let result = self.inner.put_item(req);
+        if req.table_id == self.table {
+            self.pause_once(PauseAt::AfterPut);
+        }
+        result
     }
     fn get_item(&self, req: &GetItemReq) -> Result<GetItemResp> {
         self.inner.get_item(req)
@@ -66,6 +98,7 @@ impl TablePort for FailingTable {
     }
     fn query(&self, req: &QueryReq) -> Result<QueryResp> {
         if req.table_id == self.table {
+            self.pause_once(PauseAt::TailRead);
             self.reads.lock().push(req.clone());
             if req.exclusive_start_key.is_some() && self.fail_continuation.load(Ordering::Acquire) {
                 return Err(Error::backend_message(
@@ -118,6 +151,7 @@ async fn replicas(max_credentials: u64) -> Replicas {
         inner: Arc::clone(&a.svc.store.table),
         table: a.svc.store.ids.vault_kms_audit,
         fail: AtomicBool::new(false),
+        pause: Mutex::default(),
         reads: Mutex::default(),
         fail_continuation: AtomicBool::new(false),
     });
@@ -432,4 +466,55 @@ async fn audit_history_seeks_and_verifies_across_storage_pages() -> Result<()> {
     )?;
     assert!(matches!(audit.verify_chain(), Err(Error::Corruption(_))));
     Ok(())
+}
+
+#[tokio::test]
+async fn stalled_audit_io_does_not_block_another_local_writer() {
+    use std::time::Duration;
+    let r = replicas(64).await;
+    for at in [PauseAt::BeforePut, PauseAt::TailRead, PauseAt::AfterPut] {
+        let log = Arc::new(AuditLog::new(r.b.store.clone()));
+        let initial = log.verify_chain().unwrap();
+        let (entered, waiting) = tokio::sync::oneshot::channel();
+        let (resume, release) = std::sync::mpsc::channel();
+        *r.b_table.pause.lock() = Some(Pause {
+            at,
+            entered,
+            release,
+        });
+        let slow = Arc::clone(&log);
+        let first = tokio::task::spawn_blocking(move || slow.record(kms_encrypt_input("slow")));
+        tokio::time::timeout(Duration::from_secs(5), waiting)
+            .await
+            .unwrap()
+            .unwrap();
+        let fast = Arc::clone(&log);
+        let second = tokio::task::spawn_blocking(move || {
+            fast.record(AuditInput {
+                tenant: "other",
+                ..kms_encrypt_input("fast")
+            })
+        });
+        let progress = tokio::time::timeout(Duration::from_secs(2), second).await;
+        resume.send(()).unwrap();
+        let slow = first.await.unwrap().unwrap();
+        let fast = progress
+            .unwrap_or_else(|_| panic!("blocked during {at:?}"))
+            .unwrap()
+            .unwrap();
+        let (earlier, later) = if at == PauseAt::AfterPut {
+            (slow, fast)
+        } else {
+            (fast, slow)
+        };
+        assert_eq!(earlier.seq, initial + 1);
+        assert_eq!(later.seq, initial + 2);
+        assert_eq!(later.prev_hash_hex, earlier.entry_hash_hex);
+        // Late completions must not regress the cache or force a fresh tail read.
+        r.b_table.reads.lock().clear();
+        let next = log.record(kms_encrypt_input("next")).unwrap();
+        assert!(r.b_table.reads.lock().is_empty());
+        assert_eq!(next.seq, initial + 3);
+        assert_eq!(log.verify_chain().unwrap(), next.seq);
+    }
 }
